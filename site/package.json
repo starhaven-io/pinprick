@@ -27,7 +27,7 @@
     "prettier": "^3.10.1",
     "prettier-plugin-astro": "^1.1.2",
     "typescript": "^6.0.3",
-    "wrangler": "4.165.0"
+    "wrangler": "4.168.0"
   },
   "allowScripts": {
     "esbuild": false,
