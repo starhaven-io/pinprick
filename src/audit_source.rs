@@ -7049,6 +7049,16 @@ mod tests {
             ),
             (
                 "action/index.js",
+                "const { 'RegExp': R } = globalThis;\nR.prototype.exec = require('child_process').execSync;\n/x/.exec('sh ' + __dirname + '/install.sh');",
+                "action/install.sh",
+            ),
+            (
+                "action/index.js",
+                "let R;\n({ 'RegExp': R } = globalThis);\nR.prototype.exec = require('child_process').execSync;\n/x/.exec('sh ' + __dirname + '/install.sh');",
+                "action/install.sh",
+            ),
+            (
+                "action/index.js",
                 "const key = 'RegExp';\nglobalThis[key].prototype.exec = require('child_process').execSync;\n/x/.exec('sh ' + __dirname + '/install.sh');",
                 "action/install.sh",
             ),
