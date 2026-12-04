@@ -1470,7 +1470,9 @@ impl<'s, 'a> LoaderGuard<'s, 'a> {
             "defineProperties" | "assign" => arguments.any(|source| match source.map(inner) {
                 Some(Expression::ObjectExpression(object)) => {
                     object.properties.iter().any(|property| match property {
-                        ObjectPropertyKind::ObjectProperty(property) if !property.computed => {
+                        ObjectPropertyKind::ObjectProperty(property)
+                            if !property.key.is_computed() =>
+                        {
                             key_name(&property.key).is_none_or(|key| key == "process")
                         }
                         _ => self.global_object(target, true, 0),
@@ -3342,7 +3344,10 @@ impl<'s, 'a> ModuleCopy<'s, 'a> {
                     let ObjectPropertyKind::ObjectProperty(property) = property else {
                         return None;
                     };
-                    if property.kind != PropertyKind::Init || property.method || property.computed {
+                    if property.kind != PropertyKind::Init
+                        || property.method
+                        || property.key.is_computed()
+                    {
                         return None;
                     }
                     let key = key_name(&property.key)?;
@@ -3677,12 +3682,18 @@ fn expression_property<'a>(
     }
 }
 
+/// The name a key is written as, with or without brackets: a caller that
+/// treats a computed key differently tests for one itself.
 fn key_name<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
     match key {
         PropertyKey::StaticIdentifier(name) => Some(name.name.as_str()),
         PropertyKey::PrivateIdentifier(name) => Some(name.name.as_str()),
-        PropertyKey::StringLiteral(name) => name.value.as_str(),
-        PropertyKey::NumericLiteral(number) => numeric_name(number),
+        PropertyKey::StaticStringLiteral(name) | PropertyKey::StringLiteral(name) => {
+            name.value.as_str()
+        }
+        PropertyKey::StaticNumericLiteral(number) | PropertyKey::NumericLiteral(number) => {
+            numeric_name(number)
+        }
         _ => None,
     }
 }
@@ -4136,7 +4147,9 @@ impl<'s, 'a> Analysis<'s, 'a> {
                     .properties
                     .iter()
                     .map(|property| match property {
-                        ObjectPropertyKind::ObjectProperty(property) if !property.computed => {
+                        ObjectPropertyKind::ObjectProperty(property)
+                            if !property.key.is_computed() =>
+                        {
                             key_name(&property.key)
                         }
                         _ => None,
@@ -6902,7 +6915,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
                         .then_some(&property.value);
                 }
                 Some(_)
-                    if !property.computed
+                    if !property.key.is_computed()
                         || matches!(property.key, PropertyKey::StringLiteral(_)) => {}
                 _ => return None,
             }
@@ -7190,14 +7203,14 @@ impl<'s, 'a> Analysis<'s, 'a> {
                 }
                 AstKind::BindingProperty(property) => {
                     self.property_key(&property.key) == Some("RegExp")
-                        || property.computed && self.unknown_global_key(id, &property.key)
+                        || property.key.is_computed() && self.unknown_global_key(id, &property.key)
                 }
                 AstKind::AssignmentTargetPropertyIdentifier(property) => {
                     property.binding.name.as_str() == "RegExp"
                 }
                 AstKind::AssignmentTargetPropertyProperty(property) => {
                     self.property_key(&property.name) == Some("RegExp")
-                        || property.computed && self.unknown_global_key(id, &property.name)
+                        || property.name.is_computed() && self.unknown_global_key(id, &property.name)
                 }
                 AstKind::StringLiteral(literal) => {
                     literal.value == "RegExp"
@@ -7223,7 +7236,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
                                             literal.properties.iter().all(|property| {
                                                 matches!(property,
                                                     ObjectPropertyKind::ObjectProperty(property)
-                                                        if !property.computed
+                                                        if !property.key.is_computed()
                                                             && key_name(&property.key).is_some_and(|key| {
                                                                 !matches!(key, "exec" | "__proto__" | "constructor")
                                                             }))
@@ -8398,13 +8411,13 @@ impl<'s, 'a> Analysis<'s, 'a> {
                 ClassElement::MethodDefinition(method) => {
                     method.kind == MethodDefinitionKind::Constructor
                         && !method.r#static
-                        && !method.computed
+                        && !method.key.is_computed()
                         && method.decorators.is_empty()
                         && self.field_only_constructor(&method.value)
                 }
                 ClassElement::PropertyDefinition(property) => {
                     !property.r#static
-                        && !property.computed
+                        && !property.key.is_computed()
                         && property.decorators.is_empty()
                         && property.value.as_ref().is_none_or(|value| {
                             matches!(
