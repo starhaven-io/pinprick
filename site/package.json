@@ -17,17 +17,17 @@
     "format:check": "prettier --check ."
   },
   "dependencies": {
-    "@astrojs/cloudflare": "^14.4.9",
-    "@astrojs/starlight": "^0.43.1",
-    "astro": "^7.4.13",
-    "sharp": "^0.35.5"
+    "@astrojs/cloudflare": "^14.4.10",
+    "@astrojs/starlight": "^0.43.2",
+    "astro": "^7.4.14",
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.12",
     "prettier": "^3.10.1",
     "prettier-plugin-astro": "^1.1.2",
     "typescript": "^6.0.3",
-    "wrangler": "4.168.0"
+    "wrangler": "4.170.0"
   },
   "allowScripts": {
     "esbuild": false,
