@@ -7312,6 +7312,11 @@ mod tests {
                 "const cp = require('child_process');\nconst helper = `${__dirname}/sub/install.sh`;\ncp.exec(helper);",
                 "action/sub/install.sh",
             ),
+            (
+                "action/index.js",
+                "const o = { file: __dirname + '/install.sh', run() {} };\nexecFileSync('bash', [o.file]);",
+                "action/install.sh",
+            ),
         ] {
             assert_eq!(
                 follow(&LOCATED_TREE, entry, source),
@@ -7618,6 +7623,22 @@ mod tests {
             (
                 "action/index.js",
                 "const o = { get file() { return __dirname + '/install.sh'; } };\nexecFileSync('bash', [Object.values(o)[0]]);",
+            ),
+            (
+                "action/index.js",
+                "const o = { file: __dirname + '/install.sh', get run() { execFileSync('bash', [this.file]); } };\nvoid o.run;",
+            ),
+            (
+                "action/index.js",
+                "const o = { toString() { return __dirname + '/install.sh'; } };\nexecFileSync('bash', ['' + o]);",
+            ),
+            (
+                "action/index.js",
+                "execFileSync('bash', ['install.sh'], { cwd() { return __dirname; } });",
+            ),
+            (
+                "action/index.js",
+                "execSync('ls', { shell() { return __dirname + '/sh'; } });",
             ),
             (
                 "action/index.js",
@@ -7954,6 +7975,22 @@ mod tests {
             (
                 "action/index.js",
                 "const o = { get file() { return 'install.sh'; } };\nexecFileSync('bash', [Object.values(o)[0]]);",
+            ),
+            (
+                "action/index.js",
+                "const o = { inner: {}, run() {} };\no.inner.file = __dirname + '/install.sh';\nexecFileSync('bash', [other.file]);",
+            ),
+            (
+                "action/index.js",
+                "const o = { file: 'install.sh', run() { execFileSync('bash', [this.file]); } };\nother.file = __dirname + '/install.sh';\no.run();",
+            ),
+            (
+                "action/index.js",
+                "Object.assign(globalThis, { helper() {} });\nstore.file = __dirname + '/install.sh';\nexecFileSync('bash', [other.file]);",
+            ),
+            (
+                "action/index.js",
+                "Object.assign(/x/, { extra() {} });\n/install/.exec(__dirname);",
             ),
             (
                 "action/index.js",
