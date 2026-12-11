@@ -16,10 +16,10 @@ use oxc_ast::ast::{
     Argument, ArrayExpressionElement, AssignmentExpression, AssignmentOperator, AssignmentTarget,
     BinaryOperator, BindingPattern, CallExpression, Class, ClassElement, Declaration,
     ExportDefaultDeclarationKind, Expression, ForStatementInit, ForStatementLeft, FormalParameters,
-    Function, IdentifierReference, ImportDeclarationSpecifier, ImportExpression, LogicalOperator,
-    MethodDefinitionKind, ModuleExportName, NumericLiteral, ObjectExpression, ObjectPropertyKind,
-    PropertyKey, PropertyKind, SimpleAssignmentTarget, Statement, UnaryOperator,
-    VariableDeclaration, VariableDeclarationKind,
+    Function, FunctionBody, IdentifierReference, ImportDeclarationSpecifier, ImportExpression,
+    LogicalOperator, MethodDefinitionKind, ModuleExportName, NumericLiteral, ObjectExpression,
+    ObjectMethodKind, ObjectPropertyKind, PropertyKey, SimpleAssignmentTarget, Statement,
+    UnaryOperator, VariableDeclaration, VariableDeclarationKind,
 };
 use oxc_parser::Parser;
 use oxc_semantic::{AstNodes, NodeId, Scoping, SemanticBuilder, SymbolFlags, SymbolId};
@@ -732,15 +732,23 @@ impl<'s, 'a> LoaderGuard<'s, 'a> {
     /// statement assigns its module's `exports` one a loader returned by a
     /// literal name, as bundlers define a module they leave external.
     fn external_entry(&self, entry: &'a Expression<'a>) -> Option<(&'a str, u32)> {
-        let (parameters, body) = match inner(entry) {
+        match inner(entry) {
             Expression::ArrowFunctionExpression(arrow) => {
-                (&arrow.params, arrow.body.as_function_body()?)
+                self.external_module(&arrow.params, arrow.body.as_function_body()?)
             }
             Expression::FunctionExpression(function) => {
-                (&function.params, &**function.body.as_ref()?)
+                self.external_module(&function.params, function.body.as_ref()?)
             }
-            _ => return None,
-        };
+            _ => None,
+        }
+    }
+
+    /// `external_entry` for the parameters and body of a function or method.
+    fn external_module(
+        &self,
+        parameters: &'a FormalParameters<'a>,
+        body: &'a FunctionBody<'a>,
+    ) -> Option<(&'a str, u32)> {
         let BindingPattern::BindingIdentifier(module) = &parameters.items.first()?.pattern else {
             return None;
         };
@@ -886,14 +894,27 @@ impl<'s, 'a> LoaderGuard<'s, 'a> {
         let mut externals = HashMap::new();
         let mut keys = HashSet::new();
         for property in &modules.properties {
-            let ObjectPropertyKind::ObjectProperty(property) = property else {
-                return None;
+            let (key, entry) = match property {
+                ObjectPropertyKind::ObjectProperty(property) => {
+                    (&property.key, self.external_entry(&property.value))
+                }
+                ObjectPropertyKind::MethodProperty(method)
+                    if method.kind == ObjectMethodKind::Method =>
+                {
+                    let function = &method.value;
+                    let entry = function
+                        .body
+                        .as_ref()
+                        .and_then(|body| self.external_module(&function.params, body));
+                    (&method.key, entry)
+                }
+                _ => return None,
             };
-            let key = key_name(&property.key)?;
-            if property.kind != PropertyKind::Init || !keys.insert(key) {
+            let key = key_name(key)?;
+            if !keys.insert(key) {
                 return None;
             }
-            if let Some(module) = self.external_entry(&property.value) {
+            if let Some(module) = entry {
                 externals.insert(key, module);
             }
         }
@@ -1469,14 +1490,15 @@ impl<'s, 'a> LoaderGuard<'s, 'a> {
             }
             "defineProperties" | "assign" => arguments.any(|source| match source.map(inner) {
                 Some(Expression::ObjectExpression(object)) => {
-                    object.properties.iter().any(|property| match property {
-                        ObjectPropertyKind::ObjectProperty(property)
-                            if !property.key.is_computed() =>
-                        {
-                            key_name(&property.key).is_none_or(|key| key == "process")
-                        }
-                        _ => self.global_object(target, true, 0),
-                    })
+                    object
+                        .properties
+                        .iter()
+                        .any(|property| match property.key() {
+                            Some(key) if !key.is_computed() => {
+                                key_name(key).is_none_or(|key| key == "process")
+                            }
+                            _ => self.global_object(target, true, 0),
+                        })
                 }
                 _ => self.global_object(target, true, 0),
             }),
@@ -1874,6 +1896,11 @@ impl<'s, 'a> LoaderGuard<'s, 'a> {
                             if key_name(&property.key) == Some(name) =>
                         {
                             function(&property.value)
+                        }
+                        ObjectPropertyKind::MethodProperty(method)
+                            if key_name(&method.key) == Some(name) =>
+                        {
+                            Some((method.value.node_id.get(), shift))
                         }
                         _ => None,
                     })
@@ -3344,10 +3371,7 @@ impl<'s, 'a> ModuleCopy<'s, 'a> {
                     let ObjectPropertyKind::ObjectProperty(property) = property else {
                         return None;
                     };
-                    if property.kind != PropertyKind::Init
-                        || property.method
-                        || property.key.is_computed()
-                    {
+                    if property.key.is_computed() {
                         return None;
                     }
                     let key = key_name(&property.key)?;
@@ -3769,11 +3793,18 @@ fn is_fresh_within(expression: &Expression, depth: usize) -> bool {
         | Expression::ArrowFunctionExpression(_)
         | Expression::ClassExpression(_)
         | Expression::TemplateLiteral(_) => true,
-        Expression::ObjectExpression(object) => object.properties.iter().all(|property| {
-            matches!(property, ObjectPropertyKind::ObjectProperty(property)
-                if property.kind == PropertyKind::Init
-                    && is_fresh_within(&property.value, depth + 1))
-        }),
+        Expression::ObjectExpression(object) => {
+            object.properties.iter().all(|property| match property {
+                ObjectPropertyKind::ObjectProperty(property) => {
+                    is_fresh_within(&property.value, depth + 1)
+                }
+                // A method is a function one level down.
+                ObjectPropertyKind::MethodProperty(method) => {
+                    method.kind == ObjectMethodKind::Method && depth < MAX_LOCATION_DEPTH
+                }
+                ObjectPropertyKind::SpreadProperty(_) => false,
+            })
+        }
         Expression::ArrayExpression(array) => array.elements.iter().all(|element| {
             element
                 .as_expression()
@@ -3903,11 +3934,11 @@ impl<'s, 'a> Analysis<'s, 'a> {
                         {
                             Some((self.class_owner_of(id), key_name(&method.key)))
                         }
-                        AstKind::ObjectProperty(property)
-                            if property.kind != PropertyKind::Init =>
+                        AstKind::ObjectMethodProperty(method)
+                            if method.kind != ObjectMethodKind::Method =>
                         {
                             let literal = self.nodes.parent_id(self.nodes.parent_id(id));
-                            Some((self.object_owner(literal), key_name(&property.key)))
+                            Some((self.object_owner(literal), key_name(&method.key)))
                         }
                         _ => None,
                     };
@@ -3918,6 +3949,12 @@ impl<'s, 'a> Analysis<'s, 'a> {
                     let defined = match self.nodes.parent_kind(id) {
                         AstKind::ObjectProperty(property)
                             if key_name(&property.key)
+                                .is_some_and(|key| matches!(key, "get" | "set")) =>
+                        {
+                            self.described(self.nodes.parent_id(self.nodes.parent_id(id)))
+                        }
+                        AstKind::ObjectMethodProperty(method)
+                            if key_name(&method.key)
                                 .is_some_and(|key| matches!(key, "get" | "set")) =>
                         {
                             self.described(self.nodes.parent_id(self.nodes.parent_id(id)))
@@ -4004,6 +4041,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
             self.redefined.extend(redefinitions);
             let literal = match node.kind() {
                 AstKind::ObjectProperty(property) => key_name(&property.key),
+                AstKind::ObjectMethodProperty(method) => key_name(&method.key),
                 AstKind::MethodDefinition(method) => key_name(&method.key),
                 AstKind::PropertyDefinition(property) => key_name(&property.key),
                 AstKind::AccessorProperty(property) => key_name(&property.key),
@@ -4146,12 +4184,8 @@ impl<'s, 'a> Analysis<'s, 'a> {
                 Some(object) => object
                     .properties
                     .iter()
-                    .map(|property| match property {
-                        ObjectPropertyKind::ObjectProperty(property)
-                            if !property.key.is_computed() =>
-                        {
-                            key_name(&property.key)
-                        }
+                    .map(|property| match property.key() {
+                        Some(key) if !key.is_computed() => key_name(key),
                         _ => None,
                     })
                     .collect(),
@@ -4538,7 +4572,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
                 AstKind::Function(_) => {
                     return match self.nodes.parent_kind(ancestor) {
                         AstKind::MethodDefinition(_) => self.class_owner_of(ancestor),
-                        AstKind::ObjectProperty(_) => {
+                        AstKind::ObjectProperty(_) | AstKind::ObjectMethodProperty(_) => {
                             self.object_owner(self.nodes.parent_id(self.nodes.parent_id(ancestor)))
                         }
                         _ => Owner::Receiver,
@@ -4821,6 +4855,12 @@ impl<'s, 'a> Analysis<'s, 'a> {
                         taints.push(Taint::Field(owner, self.property_key(&property.key)));
                     }
                 }
+                AstKind::ObjectMethodProperty(method) => {
+                    if method.value.span == span {
+                        let owner = self.object_owner(self.nodes.parent_id(parent));
+                        taints.push(Taint::Field(owner, self.property_key(&method.key)));
+                    }
+                }
                 AstKind::MethodDefinition(method) => {
                     taints.push(Taint::Field(
                         self.class_owner_of(parent),
@@ -4872,11 +4912,17 @@ impl<'s, 'a> Analysis<'s, 'a> {
             taints.extend(self.value_bindings(function));
             // The language runs a getter, a descriptor's `get` or an
             // implicit method whenever its object is used as a whole.
-            if let AstKind::ObjectProperty(property) = self.nodes.parent_kind(function)
-                && (property.kind != PropertyKind::Init
-                    || key_name(&property.key)
-                        .is_some_and(|key| key == "get" || IMPLICIT_METHODS.contains(&key)))
-            {
+            let implicit = |key: &'a PropertyKey<'a>| {
+                key_name(key).is_some_and(|key| key == "get" || IMPLICIT_METHODS.contains(&key))
+            };
+            let runs = match self.nodes.parent_kind(function) {
+                AstKind::ObjectProperty(property) => implicit(&property.key),
+                AstKind::ObjectMethodProperty(method) => {
+                    method.kind != ObjectMethodKind::Method || implicit(&method.key)
+                }
+                _ => false,
+            };
+            if runs {
                 taints.push(Taint::Node(
                     self.nodes.parent_id(self.nodes.parent_id(function)),
                 ));
@@ -6906,17 +6952,12 @@ impl<'s, 'a> Analysis<'s, 'a> {
         name: &str,
     ) -> Option<&'a Expression<'a>> {
         for property in literal.properties.iter().rev() {
-            let ObjectPropertyKind::ObjectProperty(property) = property else {
-                return None;
-            };
-            match key_name(&property.key) {
+            let key = property.key()?;
+            match key_name(key) {
                 Some(key) if key == name => {
-                    return (property.kind == PropertyKind::Init && !property.method)
-                        .then_some(&property.value);
+                    return property.as_property().map(|property| &property.value);
                 }
-                Some(_)
-                    if !property.key.is_computed()
-                        || matches!(property.key, PropertyKey::StringLiteral(_)) => {}
+                Some(_) if !key.is_computed() || matches!(key, PropertyKey::StringLiteral(_)) => {}
                 _ => return None,
             }
         }
@@ -7079,6 +7120,18 @@ impl<'s, 'a> Analysis<'s, 'a> {
                     }
                     None => {}
                 },
+                ObjectPropertyKind::MethodProperty(method) => match key_name(&method.key) {
+                    Some("cwd") => {
+                        return Some(LocatedDirectory::from_value(
+                            &self.opaque(method.value.span),
+                        ));
+                    }
+                    Some(_) => {}
+                    None if self.is_tainted(method.span) => {
+                        return Some(LocatedDirectory::Unresolved);
+                    }
+                    None => {}
+                },
                 ObjectPropertyKind::SpreadProperty(spread) => {
                     if self.is_tainted(spread.span) {
                         return Some(LocatedDirectory::Unresolved);
@@ -7234,12 +7287,11 @@ impl<'s, 'a> Analysis<'s, 'a> {
                                         .and_then(|source| self.object_literal(source))
                                         .is_some_and(|literal| {
                                             literal.properties.iter().all(|property| {
-                                                matches!(property,
-                                                    ObjectPropertyKind::ObjectProperty(property)
-                                                        if !property.key.is_computed()
-                                                            && key_name(&property.key).is_some_and(|key| {
-                                                                !matches!(key, "exec" | "__proto__" | "constructor")
-                                                            }))
+                                                matches!(property.key(), Some(key)
+                                                    if !key.is_computed()
+                                                        && key_name(key).is_some_and(|key| {
+                                                            !matches!(key, "exec" | "__proto__" | "constructor")
+                                                        }))
                                             })
                                         })
                                 })
@@ -8222,9 +8274,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
                     if let Some(object) = self.object_literal(object) {
                         if !object.properties.iter().all(|property| {
                             matches!(property, ObjectPropertyKind::ObjectProperty(property)
-                                if property.kind == PropertyKind::Init
-                                    && !property.method
-                                    && key_name(&property.key).is_some())
+                                if key_name(&property.key).is_some())
                         }) {
                             return None;
                         }
@@ -9446,6 +9496,10 @@ impl<'s, 'a> Analysis<'s, 'a> {
                 !key_name(&property.key).is_some_and(|key| INERT_OPTIONS.contains(&key))
                     && self.is_tainted(property.span)
             }
+            ObjectPropertyKind::MethodProperty(method) => {
+                !key_name(&method.key).is_some_and(|key| INERT_OPTIONS.contains(&key))
+                    && self.is_tainted(method.span)
+            }
             ObjectPropertyKind::SpreadProperty(spread) => self.is_tainted(spread.span),
         })
     }
@@ -9646,12 +9700,14 @@ mod tests {
             "process.env[name] = value; delete process.env.DEBUG;",
             "const key = Symbol.for('dispatcher'); Object.defineProperty(globalThis, key, { value: 1 });",
             "Object.assign(globalThis, { fetch });",
+            "Object.assign(globalThis, { fetch() {} });",
             "function run(process) { process.platform = 'win32'; }",
             "const browser = typeof window !== 'undefined' && window.process && window.process.type;",
             "class Permissions { constructor() { this.process = false; } static parse(like) { const made = new Permissions(); if (like.process) { made.process = true; } return made; } }",
             "function each(callback, thisArg = globalThis) { mark(globalThis); return global[name]; }",
             "exports.platform = os.platform(); class Glob { constructor(options) { this.platform = options.platform; } }",
             "var __webpack_modules__ = ({ 1708: ((module) => { module.exports = require('node:process'); }) });\nvar __webpack_module_cache__ = {};\nfunction __nccwpck_require__(moduleId) {\n  var cachedModule = __webpack_module_cache__[moduleId];\n  if (cachedModule !== undefined) { return cachedModule.exports; }\n  var module = __webpack_module_cache__[moduleId] = { exports: {} };\n  __webpack_modules__[moduleId].call(module.exports, module, module.exports, __nccwpck_require__);\n  return module.exports;\n}\nconst process_1 = __nccwpck_require__(1708);\nprocess_1.stdout.write(process_1.platform);",
+            "var __webpack_modules__ = ({ 1708(module) { module.exports = require('node:process'); } });\nvar __webpack_module_cache__ = {};\nfunction __nccwpck_require__(moduleId) {\n  var cachedModule = __webpack_module_cache__[moduleId];\n  if (cachedModule !== undefined) { return cachedModule.exports; }\n  var module = __webpack_module_cache__[moduleId] = { exports: {} };\n  __webpack_modules__[moduleId].call(module.exports, module, module.exports, __nccwpck_require__);\n  return module.exports;\n}\nconst process_1 = __nccwpck_require__(1708);\nprocess_1.stdout.write(process_1.platform);",
         ] {
             assert!(!replaces(source), "{source}");
         }
