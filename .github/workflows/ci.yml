@@ -161,7 +161,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read # required to read PR titles
-    uses: starhaven-io/.github/.github/workflows/reusable-conventional-commits.yml@051b9480eed0962e5639830ac3ef06528b3b899c # v2026.11.22.1
+    uses: starhaven-io/.github/.github/workflows/reusable-conventional-commits.yml@eed6c71f63d46f0b7f8cf848dd1f27e04e2f5a3e # v2026.12.15.1
 
   check:
     name: ${{ matrix.name }}
@@ -516,7 +516,7 @@ jobs:
     permissions:
       contents: read
       security-events: write # required for zizmor SARIF upload
-    uses: starhaven-io/.github/.github/workflows/reusable-zizmor.yml@051b9480eed0962e5639830ac3ef06528b3b899c # v2026.11.22.1
+    uses: starhaven-io/.github/.github/workflows/reusable-zizmor.yml@eed6c71f63d46f0b7f8cf848dd1f27e04e2f5a3e # v2026.12.15.1
 
   pinprick:
     name: pinprick
@@ -528,7 +528,7 @@ jobs:
     # Temporary trade-off: gate with the released engine until the fleet-pinned
     # scanner can follow a local reusable-workflow call. Restore PR-time
     # build-from-source dogfooding when that support is delivered.
-    uses: starhaven-io/.github/.github/workflows/reusable-pinprick-audit.yml@051b9480eed0962e5639830ac3ef06528b3b899c # v2026.11.22.1
+    uses: starhaven-io/.github/.github/workflows/reusable-pinprick-audit.yml@eed6c71f63d46f0b7f8cf848dd1f27e04e2f5a3e # v2026.12.15.1
     with:
       advanced-security: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
       fail-on-findings: true

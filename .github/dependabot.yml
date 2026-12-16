@@ -36,10 +36,6 @@ updates:
     ignore:
       # Fleet pins are owned by the sync; Dependabot never writes them.
       - dependency-name: "starhaven-io/.github/*"
-      # pinprick's source scan does not yet cover setup-node v7; reassess when it does
-      - dependency-name: "actions/setup-node"
-        versions:
-          - ">=7.0.0"
       # 4.38.3 and later bundle apache-arrow code generation that pinprick cannot verify; reassess with https://github.com/github/codeql-action/issues/4252
       - dependency-name: "github/codeql-action/*"
         versions:
