@@ -10,7 +10,7 @@ Pinprick is a Rust CLI for GitHub Actions supply-chain pinning, updates, runtime
 - `src/audited_actions.rs` and `build.rs` own catalog lookup, verification, caching, and embedding. `audited-actions/README.md` defines exact action identities; `SECURITY.md` covers signing custody and rotation.
 - `src/score.rs` implements the versioned public contract in `docs/scoring.md`.
 - `src/config.rs`, `auth.rs`, `github.rs`, and `output.rs` own configuration, token resolution, API transport, and output boundaries.
-- `Cargo.toml`, `Cargo.lock`, and `rust-toolchain.toml` define Rust requirements. `site/package.json`, its lockfile, and Wrangler config define the independent site root.
+- `Cargo.toml`, `Cargo.lock`, and `rust-toolchain.toml` define Rust requirements. `site/package.json`, its lockfile, and `site/cloudflare.config.ts` define the independent site root.
 
 ## Behavioral boundaries
 

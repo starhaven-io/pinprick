@@ -35,10 +35,10 @@ class ReleaseToolsTests < ToolingTest
     assert_includes publish, "        working-directory: site\n"
     assert_includes publish, 'CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}'
     assert_includes publish, 'CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}'
-    executable(@root.join('node_modules/.bin/wrangler'), <<~'STUB')
+    executable(@root.join('node_modules/.bin/cf'), <<~'STUB')
       #!/bin/sh
       set -eu
-      [ "$#" = 3 ] && [ "$1" = deploy ] && [ "$2" = --config ] && [ "$3" = wrangler.jsonc ]
+      [ "$#" = 3 ] && [ "$1" = deploy ] && [ "$2" = dist/client ] && [ "$3" = --no-provision ]
       [ "$CLOUDFLARE_API_TOKEN" = fixture-token ]
       printf deployed > invocation
     STUB

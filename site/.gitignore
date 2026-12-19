@@ -8,6 +8,7 @@
 .astro/
 dist/
 .wrangler/
+.cloudflare/
 
 # Dependencies
 node_modules/

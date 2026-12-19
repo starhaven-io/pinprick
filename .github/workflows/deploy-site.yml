@@ -48,8 +48,6 @@ jobs:
       - name: Build site
         working-directory: site
         run: npm run build
-      - name: Remove generated deployment configuration
-        run: rm -f site/dist/client/wrangler.json
       - name: Upload unsigned site
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -155,7 +153,7 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
-          WRANGLER_SEND_METRICS: "false"
+          CF_SEND_TELEMETRY: "false"
         # Direct invocation cannot run npm lifecycle hooks that rebuild signed assets.
         run: |
-          ./node_modules/.bin/wrangler deploy --config wrangler.jsonc
+          ./node_modules/.bin/cf deploy dist/client --no-provision
