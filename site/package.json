@@ -7,30 +7,29 @@
   },
   "scripts": {
     "dev": "astro dev",
-    "build": "astro build",
+    "build": "astro build && rm -rf dist && mkdir dist && cp -R .cloudflare/output/v1/workers/default/assets dist/client",
     "check": "astro check",
     "preview": "astro preview",
     "astro": "astro",
-    "deploy": "wrangler deploy --config wrangler.jsonc",
+    "deploy": "cf deploy dist/client --no-provision",
     "deploy:dry": "npm run deploy -- --dry-run",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },
   "dependencies": {
-    "@astrojs/cloudflare": "^14.4.10",
+    "@astrojs/cloudflare": "^15.0.0",
     "@astrojs/starlight": "^0.43.2",
-    "astro": "^7.4.14",
+    "astro": "^7.5.1",
     "sharp": "^0.35.6"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.12",
+    "cf": "1.1.0",
     "prettier": "^3.10.2",
     "prettier-plugin-astro": "^1.1.2",
-    "typescript": "^6.0.3",
-    "wrangler": "4.173.1"
+    "typescript": "^6.0.3"
   },
   "allowScripts": {
-    "esbuild": false,
     "fsevents": false,
     "workerd": false
   },
