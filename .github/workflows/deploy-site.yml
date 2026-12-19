@@ -53,6 +53,7 @@ jobs:
         with:
           name: unsigned-site
           path: site/dist
+          include-hidden-files: true # .well-known/security.txt
           if-no-files-found: error
           retention-days: 1
 
@@ -119,6 +120,7 @@ jobs:
         with:
           name: signed-site
           path: site/dist
+          include-hidden-files: true # .well-known/security.txt
           if-no-files-found: error
           retention-days: 1
 

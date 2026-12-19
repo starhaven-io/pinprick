@@ -22,6 +22,13 @@ class ReleaseToolsTests < ToolingTest
     %w[.github/workflows/deploy-site.yml scripts/check-npm-install-policy.mjs].each { |path| assert_includes push, "      - \"#{path}\"" }
   end
 
+  def test_site_artifacts_keep_hidden_build_output
+    jobs = YAML.load_file(ROOT.join('.github/workflows/deploy-site.yml')).fetch('jobs')
+    uploads = jobs.values.flat_map { |job| job.fetch('steps') }.select { |step| step['uses']&.start_with?('actions/upload-artifact@') }
+    assert_equal %w[unsigned-site signed-site], uploads.map { |step| step.dig('with', 'name') }
+    uploads.each { |step| assert_equal true, step.dig('with', 'include-hidden-files'), step.dig('with', 'name') }
+  end
+
   def test_site_deploy_preserves_signed_output_and_uses_locked_tool
     deploy = ROOT.join('.github/workflows/deploy-site.yml').read.split("\n  deploy:\n", 2)[1]
     setup, publish = deploy.split("      - name: Deploy signed site to Cloudflare Workers\n", 2)
