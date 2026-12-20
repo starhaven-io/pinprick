@@ -13,6 +13,8 @@ const pinprickVersion =
 // https://astro.build/config
 export default defineConfig({
   site: 'https://pinprick.rs',
+  // The site uses no sessions; without this the adapter adds a SESSION KV binding.
+  session: false,
   adapter: cloudflare({
     prerenderEnvironment: 'node',
     imageService: 'passthrough',

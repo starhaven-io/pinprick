@@ -1,4 +1,4 @@
-import { bindings, defineConfig } from 'cf/config';
+import { defineConfig } from 'cf/config';
 
 // The site deploys as an assets-only Worker (`cf deploy dist/client`), so this
 // config declares no entrypoint; cf rejects a directory deploy that has one.
@@ -13,9 +13,5 @@ export default defineConfig({
     // `domains`, workers.dev would default to on.
     workersDev: false,
     previewUrls: false,
-    env: {
-      // Astro sessions KV: pin the id so the SESSION binding is explicit, not inherited from the live Worker.
-      SESSION: bindings.kv({ id: '8053289ef6d64c7786e52ce98720cf49' }),
-    },
   },
 });
