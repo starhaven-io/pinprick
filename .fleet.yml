@@ -33,8 +33,8 @@ params:
       directory: "/site"
       ignore:
         - dependency-name: "typescript"
-          reason: "TypeScript 7.0 lacks Astro's required API; reassess with 7.1: https://github.com/withastro/astro/issues/17268"
-          versions: [">=7.0.0 <7.1.0"]
+          reason: "@astrojs/check requires TypeScript 5 or 6; remove this hold once it accepts TypeScript 7"
+          versions: [">=7.0.0"]
   npm-policy:
     strict-allow-scripts: true
     projects: ["site"]
