@@ -1,7 +1,11 @@
 mod audit;
+mod audit_fetches;
 mod audit_javascript;
+mod audit_javascript_fetches;
+mod audit_packages;
 mod audit_patterns;
 mod audit_python;
+mod audit_python_fetches;
 mod audit_shell;
 mod audit_source;
 mod audited_actions;
@@ -157,7 +161,13 @@ async fn main() -> ExitCode {
         .nth(1)
         .is_some_and(|argument| argument == audit_python::WORKER_ARGUMENT)
     {
-        return audit_python::run_worker();
+        return audit_python::run_worker(false);
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|argument| argument == audit_python::FETCH_WORKER_ARGUMENT)
+    {
+        return audit_python::run_worker(true);
     }
     let cli = Cli::parse();
 

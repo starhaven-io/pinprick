@@ -6,8 +6,10 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 
+use crate::audit_fetches::{DYNAMIC, FetchKind, Reading, SourceFetches};
+use crate::audit_packages;
 use crate::audit_patterns::{
     self, DOCKER_PATTERNS, DOCKER_URL_PATTERNS, JS_PATTERNS, JS_URL_PATTERNS,
     PS_INSTALL_MODULE_UNVERSIONED, PY_PATTERNS, PY_URL_PATTERNS, Pattern,
@@ -21,10 +23,12 @@ use crate::audit_patterns::{
 };
 use crate::audit_shell::{
     FileArtifactEvent, UNKNOWN_FETCH_OUTPUT, checksum_verifies_target_with_material_policy_at,
-    docker_unpinned_images, fetch_output_targets, fetch_piped_to_interpreter, file_artifact_events,
-    git_clone_has_bound_sha_checkout, has_unpinned_git_clone, imports_runtime_gpg_key_at,
-    is_shell_comment_line, join_continuations, join_docker_continuations, mutates_curl_config,
-    mutates_wget_config, mutates_wget_config_file, shell_urls_are_literal, url_piped_to_jq,
+    docker_run_documents, docker_unpinned_images, fetch_output_targets, fetch_piped_to_interpreter,
+    file_artifact_events, git_clone_has_bound_sha_checkout, has_unpinned_git_clone,
+    imports_runtime_gpg_key_at, is_shell_comment_line, join_continuations,
+    join_docker_continuations, mutates_curl_config, mutates_wget_config, mutates_wget_config_file,
+    nested_stage_words, non_literal_fetch_targets, shell_quotes_close, shell_urls,
+    shell_urls_are_literal, url_piped_to_jq,
 };
 use crate::audit_source::{
     ActionScanStatus, remote_action_scan_key, scan_action_source, scan_local_action_source_graph,
@@ -49,6 +53,10 @@ pub(crate) const REASON_TRUSTED_HOST: &str = "trusted host";
 pub(crate) const REASON_EXTRA_DATA_FORMAT: &str = "extra data format URL";
 
 struct PkgRule {
+    /// Whether one pipeline stage installs without a version, or `None` when
+    /// it does not hold the command.
+    unpinned: fn(&[String]) -> Option<bool>,
+    /// Decides for text the shell parser cannot split into the command.
     regex: &'static LazyLock<Regex>,
     is_pinned: fn(&str) -> bool,
     description: &'static str,
@@ -57,66 +65,80 @@ struct PkgRule {
 
 static PKG_RULES: &[PkgRule] = &[
     PkgRule {
+        unpinned: audit_packages::pip_install_unpinned,
         regex: &SH_PIP_UNVERSIONED,
         is_pinned: pip_install_has_version,
         description: "pip install without version pin",
         severity: audit_patterns::Severity::Low,
     },
     PkgRule {
+        unpinned: audit_packages::npm_install_unpinned,
         regex: &SH_NPM_UNVERSIONED,
         is_pinned: npm_install_has_version,
         description: "npm install without version pin",
         severity: audit_patterns::Severity::Low,
     },
     PkgRule {
+        unpinned: audit_packages::cargo_install_unpinned,
         regex: &SH_CARGO_INSTALL_UNVERSIONED,
         is_pinned: cargo_install_has_version,
         description: "cargo install without --version pin",
         severity: audit_patterns::Severity::Low,
     },
     PkgRule {
+        unpinned: audit_packages::gem_install_unpinned,
         regex: &SH_GEM_INSTALL_UNVERSIONED,
         is_pinned: gem_install_has_version,
         description: "gem install without version pin",
         severity: audit_patterns::Severity::Low,
     },
     PkgRule {
+        unpinned: audit_packages::npx_unpinned,
         regex: &SH_NPX_UNVERSIONED,
         is_pinned: npx_has_version,
         description: "npx without version pin — fetches and executes latest on every run",
         severity: audit_patterns::Severity::Medium,
     },
     PkgRule {
+        unpinned: audit_packages::pipx_install_unpinned,
         regex: &SH_PIPX_UNVERSIONED,
         is_pinned: pipx_install_has_version,
         description: "pipx install without version pin",
         severity: audit_patterns::Severity::Low,
     },
     PkgRule {
+        unpinned: audit_packages::uv_tool_install_unpinned,
         regex: &SH_UV_TOOL_INSTALL_UNVERSIONED,
         is_pinned: uv_tool_install_has_version,
         description: "uv tool install without version pin",
         severity: audit_patterns::Severity::Low,
     },
     PkgRule {
+        unpinned: audit_packages::uvx_unpinned,
         regex: &SH_UVX_UNVERSIONED,
         is_pinned: uvx_has_version,
         description: "uvx without version pin — fetches and executes latest on every run",
         severity: audit_patterns::Severity::Medium,
     },
     PkgRule {
+        unpinned: audit_packages::powershell_install_unpinned,
         regex: &PS_INSTALL_MODULE_UNVERSIONED,
         is_pinned: ps_install_has_required_version,
         description: "PowerShell Install-Module/Install-Script without -RequiredVersion",
         severity: audit_patterns::Severity::Medium,
     },
     PkgRule {
+        unpinned: audit_packages::pip_git_unpinned,
         regex: &SH_PIP_GIT_URL_UNVERSIONED,
         is_pinned: pip_git_url_has_ref,
         description: "pip install git+URL without @<ref> — tracks default branch HEAD",
         severity: audit_patterns::Severity::Medium,
     },
 ];
+
+/// Any command the rules above or the release download rule look for.
+static INSTALL_COMMAND_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:install|npm|npx|uvx|download)\b|\bInstall-").unwrap());
 
 /// Accumulates findings and (when verbose) allowed matches during a scan.
 ///
@@ -134,6 +156,9 @@ pub struct AuditCollector {
     /// Matches allowed via `extra-data-formats` — counted regardless of
     /// verbosity so repo-config notices surface score shaping.
     pub extra_data_format_allowed: usize,
+    /// Set when a source's calls could not all be read, for the caller that
+    /// scanned it to take.
+    pub(crate) unread_source: bool,
     allowed_count: usize,
 }
 
@@ -147,6 +172,7 @@ impl AuditCollector {
             verbose,
             trusted_host_allowed: 0,
             extra_data_format_allowed: 0,
+            unread_source: false,
             allowed_count: 0,
         }
     }
@@ -1029,6 +1055,7 @@ pub(crate) fn scan_run_block(
         {
             state.assume_unbound_download();
         }
+        let complete = !std::mem::take(&mut collector.unread_source);
         let offset = block.line.saturating_sub(1);
         for finding in &mut collector.findings[findings_before..] {
             finding.line = finding.line.map(|line| line.saturating_add(offset));
@@ -1036,7 +1063,7 @@ pub(crate) fn scan_run_block(
         for allowed in &mut collector.allowed[allowed_before..] {
             allowed.line = allowed.line.map(|line| line.saturating_add(offset));
         }
-        return true;
+        return complete;
     }
     scan_shell_content_with_state_at(
         &block.content,
@@ -1393,13 +1420,13 @@ pub(crate) fn scan_shell_content_with_state_at(
     // Pipe-to-shell pass runs first so its findings land before `findings_before`
     // and escape the checksum downgrade loop below.
     let mut pipe_shell_lines: HashSet<usize> = HashSet::new();
-    for (start, joined) in &logical {
+    for (li, (start, joined)) in logical.iter().enumerate() {
         if is_shell_comment_line(joined) {
             continue;
         }
         let line_num = base_line + start;
         let before = collector.findings.len();
-        check_pipe_patterns(joined, source_file, line_num, action_name, collector);
+        check_pipe_patterns(&logical, li, source_file, line_num, action_name, collector);
         if collector.findings.len() > before {
             pipe_shell_lines.insert(line_num);
         }
@@ -1444,7 +1471,21 @@ pub(crate) fn scan_shell_content_with_state_at(
             );
         }
 
-        if SH_GH_RELEASE_LATEST.is_match(line) && !gh_release_has_tag(line) {
+        let stages = if INSTALL_COMMAND_RE.is_match(line) {
+            nested_stage_words(line, true)
+        } else {
+            Vec::new()
+        };
+        let any_stage = |unpinned: fn(&[String]) -> Option<bool>| {
+            stages
+                .iter()
+                .filter_map(|words| unpinned(words))
+                .reduce(|left, right| left || right)
+        };
+
+        if any_stage(audit_packages::gh_release_unpinned)
+            .unwrap_or_else(|| SH_GH_RELEASE_LATEST.is_match(line) && !gh_release_has_tag(line))
+        {
             collector.push_finding(AuditFinding::new(
                 &audit_patterns::Severity::Medium,
                 &audit_patterns::Category::ShellFetch,
@@ -1519,7 +1560,9 @@ pub(crate) fn scan_shell_content_with_state_at(
         }
 
         for rule in PKG_RULES {
-            if rule.regex.is_match(line) && !(rule.is_pinned)(line) {
+            if any_stage(rule.unpinned)
+                .unwrap_or_else(|| rule.regex.is_match(line) && !(rule.is_pinned)(line))
+            {
                 push_pkg_finding(rule, line, source_file, line_num, action_name, collector);
             }
         }
@@ -1653,6 +1696,286 @@ const JS_SINK_MARKERS: &[&str] = &[
 ];
 const PY_SINK_MARKERS: &[&str] = &["requests.get", "requests.post", "urllib.request.urlopen"];
 
+/// How the calls a language's worker finds are read and reported.
+struct FetchLanguage {
+    name: &'static str,
+    category: audit_patterns::Category,
+    /// Text without which a source has no such calls.
+    mentions: &'static [&'static str],
+    find: fn(&str, &str) -> Reading,
+    line_patterns: &'static LazyLock<Vec<Pattern>>,
+    url_patterns: &'static LazyLock<Vec<Pattern>>,
+    /// Callees the line rules already follow.
+    line_sinks: &'static [&'static str],
+    /// A call the line rules read, around a URL.
+    request: fn(&str) -> String,
+    command: &'static str,
+}
+
+static JAVASCRIPT_FETCHES: FetchLanguage = FetchLanguage {
+    name: "JavaScript",
+    category: audit_patterns::Category::JavaScriptFetch,
+    mentions: &[
+        "curl",
+        "wget",
+        "fetch",
+        "axios",
+        "got",
+        "http",
+        "undici",
+        "downloadTool",
+        "\\x",
+        "\\u",
+    ],
+    find: crate::audit_javascript::fetches,
+    line_patterns: &JS_PATTERNS,
+    url_patterns: &JS_URL_PATTERNS,
+    line_sinks: JS_SINK_MARKERS,
+    request: |url| format!("fetch(\"{url}\")"),
+    command: "exec()/spawn() shelling out to curl/wget — runtime fetch bypasses pinning",
+};
+
+static PYTHON_FETCHES: FetchLanguage = FetchLanguage {
+    name: "Python",
+    category: audit_patterns::Category::PythonFetch,
+    mentions: &["curl", "wget", "urllib", "requests", "httpx", "\\x", "\\u"],
+    find: |_, code| crate::audit_python::fetches(code),
+    line_patterns: &PY_PATTERNS,
+    url_patterns: &PY_URL_PATTERNS,
+    line_sinks: PY_SINK_MARKERS,
+    request: |url| format!("requests.get(\"{url}\")"),
+    command: "subprocess shelling out to curl/wget — runtime fetch bypasses pinning",
+};
+
+type ReadingsByContent = HashMap<[u8; 32], Arc<Reading>>;
+
+/// The calls that fetch in a source, or `None` when it has none or cannot be
+/// read. A source is scanned more than once, so recent answers are kept by
+/// content.
+fn source_fetches(
+    language: &FetchLanguage,
+    source_file: &str,
+    content: &str,
+    collector: &mut AuditCollector,
+) -> Option<Arc<Reading>> {
+    static RECENT: LazyLock<Mutex<ReadingsByContent>> = LazyLock::new(Mutex::default);
+    const MAX_RECENT: usize = 256;
+
+    if !language.mentions.iter().any(|text| content.contains(text)) {
+        return None;
+    }
+    let path = source_file
+        .rsplit_once(" (")
+        .map_or(source_file, |(_, path)| path.trim_end_matches(')'));
+    let dialect = path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    let mut digest = Sha256::new();
+    digest.update(language.name);
+    digest.update([0]);
+    digest.update(dialect);
+    digest.update([0]);
+    digest.update(content);
+    let key: [u8; 32] = digest.finalize().into();
+    let known = RECENT
+        .lock()
+        .ok()
+        .and_then(|recent| recent.get(&key).cloned());
+    let reading = known.unwrap_or_else(|| {
+        let reading = Arc::new((language.find)(path, content));
+        if let Ok(mut recent) = RECENT.lock() {
+            if recent.len() >= MAX_RECENT {
+                recent.clear();
+            }
+            recent.insert(key, Arc::clone(&reading));
+        }
+        reading
+    });
+    // Whether a source has to parse is for its caller to say.
+    collector.unread_source |= match &*reading {
+        Reading::Read(fetches) => !fetches.complete,
+        Reading::Invalid => false,
+        Reading::Failed => true,
+    };
+    Some(reading)
+}
+
+/// `content` with blanks for comments and regular expression literals, whose
+/// quotes and brackets open nothing. Lines keep their numbers.
+fn without_opaque_text(content: &str, opaque: &[(usize, usize)]) -> String {
+    let mut bytes = content.as_bytes().to_vec();
+    for &(start, end) in opaque {
+        let Some(range) = bytes.get_mut(start..end) else {
+            continue;
+        };
+        let is_pattern = !range.starts_with(b"//") && !range.starts_with(b"/*");
+        for byte in range
+            .iter_mut()
+            .filter(|byte| !matches!(byte, b'\n' | b'\r'))
+        {
+            *byte = b' ';
+        }
+        // The literal is still a value.
+        if is_pattern && let Some(first) = range.first_mut() {
+            *first = b'0';
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| content.to_string())
+}
+
+/// Reports the calls a worker found, except those the line rules reported
+/// since `since`.
+#[allow(clippy::too_many_arguments)]
+fn report_fetch_calls(
+    language: &FetchLanguage,
+    fetches: &SourceFetches,
+    content: &str,
+    source_file: &str,
+    action_name: &str,
+    collector: &mut AuditCollector,
+    config: &Config,
+    since: usize,
+    report_unresolved: bool,
+) {
+    let line_starts: Vec<usize> = std::iter::once(0)
+        .chain(content.match_indices('\n').map(|(index, _)| index + 1))
+        .collect();
+    let line_findings = collector.findings.len();
+    for call in &fetches.calls {
+        let (Some(source), Some(callee)) = (
+            content.get(call.start..call.end),
+            content.get(call.start..call.callee_end),
+        ) else {
+            continue;
+        };
+        let line_index = line_starts.partition_point(|start| *start <= call.start) - 1;
+        let line_num = line_index + 1;
+        let line_length = line_starts
+            .get(line_index + 1)
+            .map_or(content.len(), |next| *next)
+            - line_starts[line_index];
+        let first_line = source.lines().next().unwrap_or_default();
+        let is_command = matches!(call.kind, FetchKind::Command);
+        // The line rules read this call in full.
+        if language
+            .line_patterns
+            .iter()
+            .chain(language.url_patterns.iter())
+            .any(|pattern| pattern.regex.is_match(first_line))
+        {
+            continue;
+        }
+        let excerpt: String = source
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(200)
+            .collect();
+        // A minified line holds many calls, so the text tells them apart.
+        let reported = |collector: &AuditCollector, severity: &str| {
+            collector.findings[since..].iter().any(|finding| {
+                finding.line == Some(line_num)
+                    && finding.source_file == source_file
+                    && finding.description.contains("curl") == is_command
+                    && (finding.severity == severity || severity == "medium")
+                    && (line_length <= MINIFIED_LINE_THRESHOLD
+                        || finding.pattern_matched.contains(&excerpt))
+            })
+        };
+        let finding = |severity: audit_patterns::Severity, description: String| {
+            AuditFinding::new(
+                &severity,
+                &language.category,
+                action_name,
+                source_file,
+                line_num,
+                &excerpt,
+                description,
+            )
+        };
+        let FetchKind::Request {
+            client,
+            urls,
+            known,
+        } = &call.kind
+        else {
+            if !reported(collector, "high") {
+                collector.push_finding(finding(
+                    audit_patterns::Severity::High,
+                    language.command.to_string(),
+                ));
+            }
+            continue;
+        };
+        let (literal, unknown): (Vec<&str>, Vec<&str>) = urls
+            .iter()
+            .map(|url| url.trim())
+            .partition(|url| audit_patterns::is_http_url(url));
+        if literal.is_empty() {
+            if report_unresolved
+                && *known
+                && unknown.iter().any(|url| url.starts_with(DYNAMIC))
+                && !language.line_sinks.contains(&callee)
+                && !reported(collector, "medium")
+            {
+                collector.push_finding(finding(
+                    audit_patterns::Severity::Medium,
+                    format!(
+                        "{} runtime fetch URL is non-literal and could not be verified statically",
+                        language.name
+                    ),
+                ));
+            }
+            continue;
+        }
+        let mut verdicts = AuditCollector::new(true);
+        for url in literal {
+            // Compiled code builds most URLs from its inputs. Only what the
+            // written part settles is reported there.
+            if url.contains(DYNAMIC)
+                && !report_unresolved
+                && !audit_patterns::url_is_latest(url)
+                && !url_has_version(url)
+            {
+                continue;
+            }
+            check_url_patterns(
+                language.url_patterns,
+                &(language.request)(&url.replace('"', "%22")),
+                source_file,
+                line_num,
+                action_name,
+                &mut verdicts,
+                config,
+                0,
+            );
+        }
+        let worst = verdicts
+            .findings
+            .iter()
+            .position(|finding| finding.severity == "high")
+            .or_else(|| (!verdicts.findings.is_empty()).then_some(0));
+        if let Some(worst) = worst {
+            let mut finding = verdicts.findings.swap_remove(worst);
+            if reported(collector, &finding.severity) {
+                continue;
+            }
+            finding.pattern_matched = excerpt;
+            if finding.severity != "high" {
+                finding.description = format!("{client} external URL without version pinning");
+            }
+            collector.push_finding(finding);
+        } else if !language.line_sinks.contains(&callee)
+            && let Some(mut allowed) = verdicts.allowed.into_iter().next()
+        {
+            allowed.pattern_matched = excerpt;
+            collector.push_allowed(allowed);
+        }
+    }
+    if collector.findings.len() > line_findings {
+        collector.findings[since..].sort_by_key(|finding| finding.line);
+    }
+}
+
 struct JavaScriptArrowScope {
     indentation: usize,
     names: HashSet<String>,
@@ -1667,8 +1990,13 @@ pub(crate) fn scan_js_content(
     collector: &mut AuditCollector,
     config: &Config,
 ) {
+    let findings_before = collector.findings.len();
     let mut bindings = HashMap::new();
     let bundled = is_bundled_javascript_source(source_file, content);
+    let reading = source_fetches(&JAVASCRIPT_FETCHES, source_file, content, collector);
+    let fetches = reading.as_deref().and_then(Reading::fetches);
+    let code_only = fetches.map(|fetches| without_opaque_text(content, &fetches.opaque));
+    let mut code_lines = code_only.as_deref().map(str::lines);
     let mut in_block_comment = false;
     let mut pending_sink: Option<(String, usize, bool, HashMap<String, String>)> = None;
     let mut parameter_scopes: Vec<(usize, HashSet<String>)> = Vec::new();
@@ -1677,7 +2005,10 @@ pub(crate) fn scan_js_content(
     let mut brace_depth = 0usize;
     for (i, line) in content.lines().enumerate() {
         let line_num = i + 1;
-        let code = javascript_line_without_comments(line, &mut in_block_comment);
+        let code = match code_lines.as_mut().and_then(Iterator::next) {
+            Some(code) => code.to_string(),
+            None => javascript_line_without_comments(line, &mut in_block_comment),
+        };
         let indentation = javascript_indentation(line);
         if !code.trim().is_empty() {
             unbraced_arrow_scopes.retain_mut(|scope| {
@@ -1734,6 +2065,14 @@ pub(crate) fn scan_js_content(
                     pending_sink =
                         Some((joined, pending_line, report_unresolved, pending_bindings));
                     advance_javascript_arrow_scopes(&mut unbraced_arrow_scopes, &code);
+                    check_javascript_line(
+                        line,
+                        line_num,
+                        source_file,
+                        action_name,
+                        collector,
+                        config,
+                    );
                     continue;
                 }
                 scan_indirect_url_sink(
@@ -1832,49 +2171,7 @@ pub(crate) fn scan_js_content(
             });
         }
 
-        if line.len() > MINIFIED_LINE_THRESHOLD {
-            for segment in code_segments(line) {
-                let before = collector.findings.len();
-                check_patterns(
-                    &JS_PATTERNS,
-                    segment,
-                    source_file,
-                    line_num,
-                    action_name,
-                    collector,
-                );
-                check_url_patterns(
-                    &JS_URL_PATTERNS,
-                    segment,
-                    source_file,
-                    line_num,
-                    action_name,
-                    collector,
-                    config,
-                    before,
-                );
-            }
-        } else {
-            let before = collector.findings.len();
-            check_patterns(
-                &JS_PATTERNS,
-                line,
-                source_file,
-                line_num,
-                action_name,
-                collector,
-            );
-            check_url_patterns(
-                &JS_URL_PATTERNS,
-                line,
-                source_file,
-                line_num,
-                action_name,
-                collector,
-                config,
-                before,
-            );
-        }
+        check_javascript_line(line, line_num, source_file, action_name, collector, config);
     }
 
     if let Some((pending, pending_line, report_unresolved, pending_bindings)) = pending_sink {
@@ -1891,6 +2188,73 @@ pub(crate) fn scan_js_content(
             audit_patterns::Category::JavaScriptFetch,
             "JavaScript",
             report_unresolved,
+        );
+    }
+    if let Some(fetches) = fetches {
+        report_fetch_calls(
+            &JAVASCRIPT_FETCHES,
+            fetches,
+            content,
+            source_file,
+            action_name,
+            collector,
+            config,
+            findings_before,
+            !bundled,
+        );
+    }
+}
+
+/// The rules that read one line as it is written.
+fn check_javascript_line(
+    line: &str,
+    line_num: usize,
+    source_file: &str,
+    action_name: &str,
+    collector: &mut AuditCollector,
+    config: &Config,
+) {
+    if line.len() > MINIFIED_LINE_THRESHOLD {
+        for segment in code_segments(line) {
+            let before = collector.findings.len();
+            check_patterns(
+                &JS_PATTERNS,
+                segment,
+                source_file,
+                line_num,
+                action_name,
+                collector,
+            );
+            check_url_patterns(
+                &JS_URL_PATTERNS,
+                segment,
+                source_file,
+                line_num,
+                action_name,
+                collector,
+                config,
+                before,
+            );
+        }
+    } else {
+        let before = collector.findings.len();
+        check_patterns(
+            &JS_PATTERNS,
+            line,
+            source_file,
+            line_num,
+            action_name,
+            collector,
+        );
+        check_url_patterns(
+            &JS_URL_PATTERNS,
+            line,
+            source_file,
+            line_num,
+            action_name,
+            collector,
+            config,
+            before,
         );
     }
 }
@@ -2100,6 +2464,7 @@ pub(crate) fn scan_py_content(
     collector: &mut AuditCollector,
     config: &Config,
 ) {
+    let findings_before = collector.findings.len();
     let mut bindings = HashMap::new();
     let mut pending_sink: Option<(String, usize, HashMap<String, String>)> = None;
     let mut parameter_scopes: Vec<(usize, HashSet<String>)> = Vec::new();
@@ -2143,6 +2508,7 @@ pub(crate) fn scan_py_content(
                 let joined = format!("{prefix}{}", code.trim_start());
                 if sink_waits_for_argument(&joined, PY_SINK_MARKERS) {
                     pending_sink = Some((joined, pending_line, pending_bindings));
+                    check_python_line(&code, line_num, source_file, action_name, collector, config);
                     continue;
                 }
                 scan_indirect_url_sink(
@@ -2217,25 +2583,7 @@ pub(crate) fn scan_py_content(
             parameter_scopes.push(scope);
         }
 
-        let before = collector.findings.len();
-        check_patterns(
-            &PY_PATTERNS,
-            &code,
-            source_file,
-            line_num,
-            action_name,
-            collector,
-        );
-        check_url_patterns(
-            &PY_URL_PATTERNS,
-            &code,
-            source_file,
-            line_num,
-            action_name,
-            collector,
-            config,
-            before,
-        );
+        check_python_line(&code, line_num, source_file, action_name, collector, config);
     }
 
     if let Some((pending, pending_line, pending_bindings)) = pending_sink {
@@ -2254,6 +2602,49 @@ pub(crate) fn scan_py_content(
             true,
         );
     }
+    let reading = source_fetches(&PYTHON_FETCHES, source_file, content, collector);
+    if let Some(fetches) = reading.as_deref().and_then(Reading::fetches) {
+        report_fetch_calls(
+            &PYTHON_FETCHES,
+            fetches,
+            content,
+            source_file,
+            action_name,
+            collector,
+            config,
+            findings_before,
+            true,
+        );
+    }
+}
+
+fn check_python_line(
+    code: &str,
+    line_num: usize,
+    source_file: &str,
+    action_name: &str,
+    collector: &mut AuditCollector,
+    config: &Config,
+) {
+    let before = collector.findings.len();
+    check_patterns(
+        &PY_PATTERNS,
+        code,
+        source_file,
+        line_num,
+        action_name,
+        collector,
+    );
+    check_url_patterns(
+        &PY_URL_PATTERNS,
+        code,
+        source_file,
+        line_num,
+        action_name,
+        collector,
+        config,
+        before,
+    );
 }
 
 pub(crate) fn python_line_without_comment(line: &str) -> String {
@@ -3608,10 +3999,10 @@ pub(crate) fn scan_dockerfile_content(
 
     // Escalate `RUN curl ... | sh` from medium (DOCKER_RUN_CURL) to high.
     let mut pipe_shell_lines: HashSet<usize> = HashSet::new();
-    for (start, line) in &logical {
+    for (li, (start, _)) in logical.iter().enumerate() {
         let line_num = start + 1;
         let before = collector.findings.len();
-        check_pipe_patterns(line, source_file, line_num, action_name, collector);
+        check_pipe_patterns(&logical, li, source_file, line_num, action_name, collector);
         if collector.findings.len() > before {
             pipe_shell_lines.insert(line_num);
         }
@@ -3680,6 +4071,43 @@ pub(crate) fn scan_dockerfile_content(
             }
         }
     }
+    scan_docker_run_documents(content, source_file, action_name, collector);
+}
+
+/// Fetches in the scripts `RUN` instructions hold in here-documents, reported
+/// as they are on a `RUN` line of their own.
+fn scan_docker_run_documents(
+    content: &str,
+    source_file: &str,
+    action_name: &str,
+    collector: &mut AuditCollector,
+) {
+    for (_, documents) in docker_run_documents(content) {
+        for (first, text) in documents {
+            for (start, line) in join_continuations(&text) {
+                let line_num = first + start + 1;
+                let reported = collector.findings.iter().any(|finding| {
+                    finding.source_file == source_file && finding.line == Some(line_num)
+                });
+                if reported || is_shell_comment_line(&line) {
+                    continue;
+                }
+                let instruction = format!("RUN {}", line.trim_start());
+                for pattern in DOCKER_PATTERNS
+                    .iter()
+                    .filter(|pattern| pattern.regex.is_match(&instruction))
+                {
+                    collector.push_finding(AuditFinding::from_pattern(
+                        pattern,
+                        action_name,
+                        source_file,
+                        line_num,
+                        &line,
+                    ));
+                }
+            }
+        }
+    }
 }
 
 enum NonLiteralFetch {
@@ -3689,11 +4117,8 @@ enum NonLiteralFetch {
 }
 
 fn classify_non_literal_executable(line: &str, config: &Config) -> NonLiteralFetch {
-    if extract_urls(line).next().is_some() || !line.contains('$') {
-        return NonLiteralFetch::None;
-    }
     let mut extra_data_format = false;
-    for target in fetch_output_targets(line) {
+    for target in non_literal_fetch_targets(line) {
         if target.contains('$') || target == "/dev/null" {
             continue;
         }
@@ -3744,10 +4169,10 @@ fn check_url_patterns(
     // would reach the identical verdict on the identical URL set: record once
     // for the first match instead of once per pattern (`curl … && wget …`
     // previously emitted two findings for the same line).
-    let bare_urls = if patterns
+    let shell = patterns
         .first()
-        .is_some_and(|pattern| matches!(pattern.category, audit_patterns::Category::ShellFetch))
-    {
+        .is_some_and(|pattern| matches!(pattern.category, audit_patterns::Category::ShellFetch));
+    let bare_urls = if shell {
         crate::audit_shell::schemeless_fetch_urls(line)
     } else {
         Vec::new()
@@ -3760,7 +4185,13 @@ fn check_url_patterns(
         return;
     };
 
-    let urls: Vec<_> = extract_urls(line)
+    let written_urls: Vec<&str> = if shell {
+        shell_urls(line).into_iter().map(|(_, url)| url).collect()
+    } else {
+        extract_urls(line).collect()
+    };
+    let urls: Vec<_> = written_urls
+        .into_iter()
         .map(|url| (url.to_string(), url.to_string()))
         .chain(
             bare_urls
@@ -3862,22 +4293,57 @@ fn check_url_patterns(
     // No URL on the line: nothing to record.
 }
 
+/// Lines a quoted program may take in before its end is given up on.
+const MAX_QUOTED_LINES: usize = 200;
+
+/// Whether an interpreter runs what a fetch on logical line `li` prints. A
+/// program quoted across several lines is read whole before it is judged.
+fn line_pipes_fetch_to_interpreter(logical: &[(usize, String)], li: usize) -> bool {
+    let line = run_instruction_command(&logical[li].1);
+    if !fetch_piped_to_interpreter(line) {
+        return false;
+    }
+    if shell_quotes_close(line) {
+        return true;
+    }
+    let mut command = line.to_string();
+    for (_, next) in logical.iter().skip(li + 1).take(MAX_QUOTED_LINES) {
+        command.push('\n');
+        command.push_str(next);
+        if shell_quotes_close(&command) {
+            return fetch_piped_to_interpreter(&command);
+        }
+    }
+    true
+}
+
+/// A Dockerfile `RUN` instruction's command, or any other line as it is.
+fn run_instruction_command(line: &str) -> &str {
+    line.trim_start()
+        .split_once(char::is_whitespace)
+        .filter(|(instruction, _)| instruction.eq_ignore_ascii_case("RUN"))
+        .map_or(line, |(_, command)| command)
+}
+
 fn check_pipe_patterns(
-    line: &str,
+    logical: &[(usize, String)],
+    li: usize,
     source_file: &str,
     line_num: usize,
     action_name: &str,
     collector: &mut AuditCollector,
 ) {
-    let command = line
-        .trim_start()
-        .split_once(char::is_whitespace)
-        .filter(|(instruction, _)| instruction.eq_ignore_ascii_case("RUN"))
-        .map_or(line, |(_, command)| command);
-    let pattern = SHELL_PIPE_PATTERNS
-        .iter()
-        .find(|pattern| pattern.regex.is_match(line))
-        .or_else(|| fetch_piped_to_interpreter(command).then_some(&SHELL_PIPE_PATTERNS[0]));
+    let line = logical[li].1.as_str();
+    let (piped, substituted) = SHELL_PIPE_PATTERNS
+        .split_first()
+        .expect("the pipe rule comes first");
+    let pattern = if line_pipes_fetch_to_interpreter(logical, li) {
+        Some(piped)
+    } else {
+        substituted
+            .iter()
+            .find(|pattern| pattern.regex.is_match(line))
+    };
     if let Some(pattern) = pattern {
         collector.push_finding(AuditFinding::from_pattern(
             pattern,
@@ -5742,6 +6208,41 @@ fetch(process.env.URL);"#,
                 .description
                 .contains("bound to an external URL")
         );
+    }
+
+    #[test]
+    fn a_source_too_costly_to_follow_leaves_coverage_incomplete() {
+        let chain: String = (0..60)
+            .map(|index| {
+                let next = format!("...a{}", index + 1);
+                format!("const a{index} = [{next}, {next}];\n")
+            })
+            .collect();
+        let run =
+            "require('child_process').spawnSync('tool', a0);\nfetch('https://example.com/tool');";
+        let block = |shell: &str, content: String| WorkflowRunBlock {
+            line: 1,
+            content,
+            working_directory: None,
+            shell: Some(shell.to_string()),
+        };
+        for (content, complete) in [
+            (format!("{chain}{run}"), false),
+            (format!("const a0 = ['x'];\n{run}"), true),
+        ] {
+            let mut collector = AuditCollector::new(false);
+            let scanned = scan_run_block(
+                &block("node", content),
+                "ci.yml",
+                "",
+                &mut collector,
+                &DEFAULT_CONFIG,
+                &mut ShellScanState::default(),
+            );
+            assert_eq!(scanned, complete);
+            assert!(!collector.unread_source);
+            assert_eq!(collector.findings.len(), 1);
+        }
     }
 
     #[test]
