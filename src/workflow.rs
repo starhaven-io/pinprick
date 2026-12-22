@@ -70,6 +70,21 @@ static BLOCK_SCALAR_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+// A block mapping key, and what follows its colon.
+static BLOCK_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"^(?P<indent>\s*)(?P<dash>(?:-\s+)*)"#,
+        r#"(?P<key>\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s\"'#\[\]{},][^#]*?)"#,
+        r#"\s*:(?P<value>\s.*)?$"#,
+    ))
+    .unwrap()
+});
+
+// Nothing but node properties, a comment, or an opening flow brace, so the
+// key's mapping is on the lines below it.
+static NESTED_MAPPING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:[&!]\S*\s+)*(?:[&!]\S*|\{)?\s*(?:#.*)?$").unwrap());
+
 #[derive(Debug, Clone)]
 pub struct LocalActionRef {
     pub path: String,
@@ -570,12 +585,59 @@ fn is_inside_yaml_quotes(line: &str, position: usize) -> bool {
     quote.is_some()
 }
 
+/// The block mapping keys enclosing the current line, outermost first, as
+/// `(column, key, whether its value is a nested mapping)`.
+#[derive(Default)]
+struct OpenKeys<'a>(Vec<(usize, &'a str, bool)>);
+
+impl<'a> OpenKeys<'a> {
+    /// Record `line`, and return whether it sets an `env` variable or a `with`
+    /// input named `uses`, which is data and not an action reference.
+    ///
+    /// Columns are a heuristic, so an answer of `true` is never the last word:
+    /// `uses_hidden_from_line_scan` refuses a file whose parsed document has an
+    /// action reference on a line dropped here.
+    fn enter(&mut self, line: &'a str) -> bool {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            return false;
+        }
+        let indent = line.len() - line.trim_start().len();
+        let Some(caps) = BLOCK_KEY_RE.captures(line) else {
+            self.0.retain(|(column, ..)| *column < indent);
+            return false;
+        };
+        let in_sequence = !caps["dash"].is_empty();
+        let column = indent + caps["dash"].len();
+        // A sequence may sit at the same column as the key that holds it.
+        self.0
+            .retain(|(open, ..)| *open < column && (!in_sequence || *open <= indent));
+
+        let key = caps.name("key").unwrap().as_str().trim_matches(['"', '\'']);
+        let names_input = key == "uses" && !in_sequence && self.holds_inputs();
+        let nested = caps
+            .name("value")
+            .is_none_or(|value| NESTED_MAPPING_RE.is_match(value.as_str()));
+        self.0.push((column, key, nested));
+        names_input
+    }
+
+    fn holds_inputs(&self) -> bool {
+        match self.0.as_slice() {
+            // `env` and `with` are also valid job IDs.
+            [(_, "jobs", _), _] => false,
+            [.., (_, "env" | "with", nested)] => *nested,
+            _ => false,
+        }
+    }
+}
+
 /// Iterate the scannable lines of workflow YAML as `(1-based line number,
 /// line)`, skipping the bodies of block scalars so that shell heredocs, inline
 /// docs, and `with: script: |` snippets can't false-match on literal
-/// `- uses:` text.
+/// `- uses:` text, and skipping `env` and `with` entries named `uses`.
 fn scannable_lines(content: &str) -> impl Iterator<Item = (usize, &str)> {
     let mut block_parent_col: Option<usize> = None;
+    let mut open_keys = OpenKeys::default();
 
     content.lines().enumerate().filter_map(move |(i, line)| {
         if let Some(start_col) = block_parent_col {
@@ -586,6 +648,8 @@ fn scannable_lines(content: &str) -> impl Iterator<Item = (usize, &str)> {
             block_parent_col = None;
         }
 
+        let names_input = open_keys.enter(line);
+
         if let Some(caps) = BLOCK_SCALAR_RE.captures(line) {
             // The scalar ends at the first line not indented past its parent
             // node: the key in `- key: |`, the dash in a bare `- |` entry.
@@ -593,11 +657,13 @@ fn scannable_lines(content: &str) -> impl Iterator<Item = (usize, &str)> {
             // `uses:` that follows `- name: >` in the same step.
             let indent = caps["indent"].len();
             block_parent_col = Some(indent + caps.name("dash").map_or(0, |dash| dash.len()));
-            return (!candidate_uses_values_on_line(line).is_empty() || has_escaped_uses_key(line))
-                .then_some((i + 1, line));
+            return (!names_input
+                && (!candidate_uses_values_on_line(line).is_empty()
+                    || has_escaped_uses_key(line)))
+            .then_some((i + 1, line));
         }
 
-        Some((i + 1, line))
+        (!names_input).then_some((i + 1, line))
     })
 }
 
@@ -717,7 +783,10 @@ fn uses_hidden_from_line_scan(content: &str) -> Vec<UnsupportedUsesRef> {
         .map(|value| value.value)
         .collect();
     let mut parsed = std::collections::BTreeSet::new();
-    collect_uses_values(&document, &mut parsed);
+    let jobs = document
+        .get("jobs")
+        .and_then(serde_norway::Value::as_mapping);
+    collect_uses_values(&document, false, jobs, &mut parsed);
     parsed
         .into_iter()
         .filter(|value| !seen.contains(value))
@@ -731,27 +800,38 @@ fn uses_hidden_from_line_scan(content: &str) -> Vec<UnsupportedUsesRef> {
         .collect()
 }
 
+/// Collect every `uses` string except the `env` and `with` entries that
+/// [`scannable_lines`] leaves out. `inputs` says that `value` is the mapping of
+/// one of those keys.
 fn collect_uses_values<'a>(
     value: &'a serde_norway::Value,
+    inputs: bool,
+    jobs: Option<&'a serde_norway::Mapping>,
     found: &mut std::collections::BTreeSet<&'a str>,
 ) {
     match value {
         serde_norway::Value::Mapping(mapping) => {
+            let is_jobs = jobs.is_some_and(|jobs| std::ptr::eq(jobs, mapping));
             for (key, value) in mapping {
-                if untagged(key).as_str() == Some("uses")
+                let key = untagged(key).as_str();
+                if key == Some("uses")
+                    && !inputs
                     && let Some(reference) = untagged(value).as_str()
                 {
                     found.insert(reference);
                 }
-                collect_uses_values(value, found);
+                let inputs = !is_jobs && matches!(key, Some("env" | "with"));
+                collect_uses_values(value, inputs, jobs, found);
             }
         }
         serde_norway::Value::Sequence(sequence) => {
             for item in sequence {
-                collect_uses_values(item, found);
+                collect_uses_values(item, false, jobs, found);
             }
         }
-        serde_norway::Value::Tagged(tagged) => collect_uses_values(&tagged.value, found),
+        serde_norway::Value::Tagged(tagged) => {
+            collect_uses_values(&tagged.value, inputs, jobs, found);
+        }
         _ => {}
     }
 }
@@ -1565,6 +1645,67 @@ jobs:
         let line = "      - uses: actions/checkout@v4";
         let r = parse_uses_line(line, 1).unwrap();
         assert_eq!(r.raw_line, line);
+    }
+
+    // ── env and with entries named `uses` ───────────────────────────────
+
+    fn scanned(content: &str) -> Vec<(usize, String)> {
+        scan_content(content)
+            .iter()
+            .map(|action| (action.line_number, action.full_name()))
+            .collect()
+    }
+
+    #[test]
+    fn env_and_with_entries_named_uses_are_not_actions() {
+        for inputs in [
+            "env:\n  uses: data/value@v1\n",
+            "\"env\": &shared # note\n  # uses: comment\n\n  A: 1\n  \"uses\": data/value@v1\n",
+            "env: {\n  uses: data/value@v1 }\n",
+            "env:\n  SCRIPT: |\n    jobs:\n  uses: ./data\n",
+            "env:\n  my key: 1\n  uses: docker://data:v1\n",
+        ] {
+            let content = format!(
+                "{inputs}jobs:\n  test:\n    env:\n      uses: data/value@v1\n    steps:\n    - name: a\n      env:\n        uses: data/value@v1\n      with:\n        uses: data/value@v1\n      uses: real/action@v1\n"
+            );
+            assert_eq!(
+                scanned(&content),
+                [(content.lines().count(), "real/action".to_string())],
+                "{inputs}"
+            );
+            assert!(scan_local_actions(&content).is_empty(), "{inputs}");
+            assert!(scan_docker_refs(&content).is_empty(), "{inputs}");
+            assert!(scan_unsupported_uses(&content).is_empty(), "{inputs}");
+        }
+    }
+
+    #[test]
+    fn actions_next_to_env_and_with_are_still_found() {
+        let content = "jobs:\n  env:\n    uses: call/env@v1\n  with:\n    uses: call/with@v1\n    with:\n      a: 1\n  test:\n    steps:\n    - env:\n        A: 1\n      uses: step/one@v1\n    - with:\n      uses: step/two@v1\n    -   env: {}\n        uses: step/three@v1\n";
+        assert_eq!(
+            scanned(content),
+            [
+                (3, "call/env".to_string()),
+                (5, "call/with".to_string()),
+                (12, "step/one".to_string()),
+                (14, "step/two".to_string()),
+                (16, "step/three".to_string()),
+            ]
+        );
+        assert!(scan_unsupported_uses(content).is_empty());
+    }
+
+    #[test]
+    fn an_action_mistaken_for_an_input_is_refused() {
+        // Flow style makes the columns meaningless, and an alias reuses the
+        // variables as a step.
+        for content in [
+            "jobs:\n  test:\n    steps: [{\n     env: {\n         A: 1 },\n       uses: step/one@v1 }]\n",
+            "env: &shared\n  uses: step/one@v1\njobs:\n  test:\n    steps:\n      - *shared\n",
+        ] {
+            assert!(scanned(content).is_empty(), "{content}");
+            assert_eq!(scan_unsupported_uses(content).len(), 1, "{content}");
+        }
     }
 
     // ── build_pinned_line ───────────────────────────────────────────────

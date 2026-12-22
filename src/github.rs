@@ -37,6 +37,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const LIST_PAGE_SIZE: usize = 100;
 const MAX_LIST_PAGES: usize = 10;
 
+/// Cap on annotated tags pointing at other annotated tags, one request each.
+const MAX_TAG_DEPTH: usize = 10;
+
 /// Cap on a buffered response body — a hostile endpoint could otherwise stream
 /// gigabytes of "action source" into memory.
 pub(crate) const MAX_RESPONSE_BYTES: usize = 50 * 1024 * 1024;
@@ -97,12 +100,7 @@ struct GitObject {
 
 #[derive(Deserialize)]
 struct TagObject {
-    object: TagTarget,
-}
-
-#[derive(Deserialize)]
-struct TagTarget {
-    sha: String,
+    object: GitObject,
 }
 
 #[derive(Deserialize)]
@@ -299,7 +297,8 @@ impl GitHubClient {
         ))
     }
 
-    /// Resolve a tag to its commit SHA, following annotated tag objects.
+    /// Resolve a tag to its commit SHA, following annotated tag objects. A
+    /// missing tag is [`GitHubError::TagNotFound`].
     pub async fn resolve_tag(&self, owner: &str, repo: &str, tag: &str) -> Result<String> {
         // Tags may legitimately contain `/` (e.g. `release/v1.2`), so encode
         // per segment rather than as a single component.
@@ -321,22 +320,53 @@ impl GitHubClient {
 
         let git_ref: GitRef = resp.json().await.context("parsing tag ref response")?;
 
-        if git_ref.object.object_type == "tag" {
-            let tag_url = format!(
-                "{}/git/tags/{}",
-                self.repo_url(owner, repo)?,
-                encode_path_segment(&git_ref.object.sha)?
-            );
-            let tag_resp = self.get(&tag_url).await?;
-            ensure_success(
-                &tag_resp,
-                format!("resolving annotated tag {tag} in {owner}/{repo}"),
-            )?;
-            let tag_obj: TagObject = tag_resp.json().await.context("parsing tag object")?;
-            Ok(tag_obj.object.sha)
-        } else {
-            Ok(git_ref.object.sha)
+        self.peel_to_commit(owner, repo, git_ref.object).await
+    }
+
+    /// Follow annotated tag objects from a tag ref's target to its commit. An
+    /// annotated tag can point at another one, and only the last target is a
+    /// commit that `uses:` can pin.
+    async fn peel_to_commit(
+        &self,
+        owner: &str,
+        repo: &str,
+        mut object: GitObject,
+    ) -> Result<String> {
+        let base = self.repo_url(owner, repo)?;
+        for _ in 0..MAX_TAG_DEPTH {
+            if object.object_type != "tag" {
+                break;
+            }
+            let url = format!("{base}/git/tags/{}", encode_path_segment(&object.sha)?);
+            let resp = self.get(&url).await?;
+            ensure_success(&resp, format!("reading an annotated tag in {owner}/{repo}"))?;
+            let tag: TagObject = resp.json().await.context("parsing tag object")?;
+            object = tag.object;
         }
+        match object.object_type.as_str() {
+            "commit" => Ok(object.sha),
+            "tag" => bail!("annotated tags are nested more than {MAX_TAG_DEPTH} levels deep"),
+            other => bail!("the tag points at a {other}, not a commit"),
+        }
+    }
+
+    /// Whether a branch with exactly this name exists. Unlike a tag, a branch
+    /// has no fixed commit to pin.
+    pub async fn branch_exists(&self, owner: &str, repo: &str, branch: &str) -> Result<bool> {
+        let url = format!(
+            "{}/git/ref/heads/{}",
+            self.repo_url(owner, repo)?,
+            percent_encode_path(branch)?
+        );
+        let resp = self.get(&url).await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(false);
+        }
+        ensure_success(
+            &resp,
+            format!("looking up branch {branch} in {owner}/{repo}"),
+        )?;
+        Ok(true)
     }
 
     /// Find the most specific tag pointing at a given SHA.
@@ -363,36 +393,16 @@ impl GitHubClient {
         };
 
         let mut best = original_tag.to_string();
-        for r in &refs {
+        for r in refs {
             let tag_name = r.ref_name.strip_prefix("refs/tags/").unwrap_or(&r.ref_name);
-            let resolved = if r.object.object_type == "tag" {
-                self.resolve_annotated_tag(owner, repo, &r.object.sha).await
-            } else {
-                r.object.sha.clone()
-            };
+            let resolved = self.peel_to_commit(owner, repo, r.object).await;
 
-            if resolved == sha && tag_name.len() > best.len() {
+            if resolved.is_ok_and(|resolved| resolved == sha) && tag_name.len() > best.len() {
                 best = tag_name.to_string();
             }
         }
 
         best
-    }
-
-    async fn resolve_annotated_tag(&self, owner: &str, repo: &str, tag_sha: &str) -> String {
-        let (Ok(base), Ok(encoded_sha)) =
-            (self.repo_url(owner, repo), encode_path_segment(tag_sha))
-        else {
-            return String::new();
-        };
-        let url = format!("{base}/git/tags/{encoded_sha}");
-        let Ok(resp) = self.get(&url).await else {
-            return String::new();
-        };
-        resp.json::<TagObject>()
-            .await
-            .map(|t| t.object.sha)
-            .unwrap_or_default()
     }
 
     /// List releases for a repo (bounded pagination, most recent first).
@@ -830,7 +840,7 @@ mod tests {
             Mock::given(method("GET"))
                 .and(path("/repos/o/r/git/tags/tagobjsha"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                    "object": { "sha": "commitsha" }
+                    "object": { "sha": "commitsha", "type": "commit" }
                 })))
                 .mount(&server)
                 .await;
@@ -841,6 +851,62 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(sha, "commitsha");
+        }
+
+        async fn mount_tag_object(server: &MockServer, sha: &str, target: &str, kind: &str) {
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/o/r/git/tags/{sha}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "object": { "sha": target, "type": kind }
+                })))
+                .mount(server)
+                .await;
+        }
+
+        #[tokio::test]
+        async fn tags_pointing_at_annotated_tags_resolve_to_the_commit() {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/git/ref/tags/v4"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "object": { "sha": "outer", "type": "tag" }
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/git/matching-refs/tags/v4"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                    { "ref": "refs/tags/v4", "object": { "sha": "outer", "type": "tag" } },
+                    { "ref": "refs/tags/v4.2.1", "object": { "sha": "inner", "type": "tag" } }
+                ])))
+                .mount(&server)
+                .await;
+            mount_tag_object(&server, "outer", "inner", "tag").await;
+            mount_tag_object(&server, "inner", "commitsha", "commit").await;
+
+            let client = client_for(&server).await;
+            let sha = client.resolve_tag("o", "r", "v4").await.unwrap();
+            assert_eq!(sha, "commitsha");
+            assert_eq!(client.find_exact_tag("o", "r", &sha, "v4").await, "v4.2.1");
+        }
+
+        #[tokio::test]
+        async fn tags_that_never_reach_a_commit_are_errors() {
+            for (target, kind) in [("loop", "tag"), ("tree", "tree")] {
+                let server = MockServer::start().await;
+                Mock::given(method("GET"))
+                    .and(path("/repos/o/r/git/ref/tags/v1"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                        "object": { "sha": "loop", "type": "tag" }
+                    })))
+                    .mount(&server)
+                    .await;
+                mount_tag_object(&server, "loop", target, kind).await;
+
+                let result = client_for(&server).await.resolve_tag("o", "r", "v1").await;
+                assert!(result.is_err(), "{kind}");
+                assert!(server.received_requests().await.unwrap().len() <= MAX_TAG_DEPTH + 1);
+            }
         }
 
         #[tokio::test]
