@@ -21,6 +21,7 @@ pinprick update /path/to/repo
 - Queries the GitHub Releases API for the latest non-draft, non-prerelease release
 - Compares version numbers numerically — suggests the latest release regardless of major version
 - Dry-run by default — shows what would change without writing files
+- `--write` replaces the SHA and the version that opens the comment, including after a prefix that Renovate, ratchet, or pin-github-action writes, such as `tag=` or `ratchet:owner/repo@`. The rest of the comment is kept
 - Each update is printed with a link to the release page for easy changelog review
 - Exit code 1 when updates are available (useful in CI)
 - Exit code 2 when any action could not be checked. `--write` stages every result and changes no files when an API lookup fails. A pinned SHA with no version tag is reported as skipped but does not block independently verified updates

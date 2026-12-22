@@ -74,11 +74,9 @@ async fn run_with_client(
             // non-version annotation like `# pinned manually`), ask GitHub
             // which tag points at the SHA instead of silently skipping — or,
             // worse, comparing against the annotation text.
-            let comment_tag = action
-                .tag_comment
-                .as_deref()
-                .map(leading_version_token)
-                .filter(|t| is_version_like(t));
+            let comment_tag = action.tag_comment.as_deref().and_then(|comment| {
+                workflow::comment_version(comment).map(|version| comment[version].to_string())
+            });
             let current_tag = match comment_tag {
                 Some(t) => t,
                 None => {
@@ -86,7 +84,7 @@ async fn run_with_client(
                         .sha_to_tag(&action.owner, &action.repo, &action.ref_string)
                         .await
                     {
-                        Ok(Some(tag)) => leading_version_token(&tag),
+                        Ok(Some(tag)) => tag,
                         Ok(None) => {
                             report.skipped.push(update_failure(
                                 file,
@@ -325,21 +323,6 @@ fn is_version_like(tag: &str) -> bool {
         .starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// The leading `v?N…` version token of a `# comment` (up to the first space or
-/// `(`), so an annotation like `# v1.2.3 (pinned)` doesn't break the comparison.
-/// Falls back to the whole comment when it doesn't start with a version.
-fn leading_version_token(comment: &str) -> String {
-    let trimmed = comment.trim();
-    let rest = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    if !rest.starts_with(|c: char| c.is_ascii_digit()) {
-        return trimmed.to_string();
-    }
-    let end = trimmed
-        .find(|c: char| c.is_whitespace() || c == '(')
-        .unwrap_or(trimmed.len());
-    trimmed[..end].to_string()
-}
-
 /// Simple version comparison: extract numeric components, then use the
 /// presence of a pre-release suffix as a tie-breaker so that a stable release
 /// sorts newer than a pre-release with the same numeric prefix.
@@ -573,23 +556,6 @@ mod tests {
         assert!(!is_version_like("codeql-bundle-v1"));
     }
 
-    #[test]
-    fn leading_version_token_extracts_version() {
-        assert_eq!(leading_version_token("v6.0.2"), "v6.0.2");
-        assert_eq!(leading_version_token("  v6.0.2  "), "v6.0.2");
-        assert_eq!(
-            leading_version_token("v6.0.2 (pinned by renovate)"),
-            "v6.0.2"
-        );
-        assert_eq!(
-            leading_version_token("v1.2.3-rc1 do not bump"),
-            "v1.2.3-rc1"
-        );
-        assert_eq!(leading_version_token("1.2.3"), "1.2.3");
-        // No leading version → fall back to the whole comment unchanged.
-        assert_eq!(leading_version_token("pinned manually"), "pinned manually");
-    }
-
     mod command {
         use super::*;
         use crate::github::GitHubClient;
@@ -804,6 +770,69 @@ mod tests {
                 std::fs::read_to_string(&file).unwrap(),
                 format!("jobs:\n  test:\n    steps:\n      - uses: o/r@{NEW_SHA} # v1.1.0\n")
             );
+        }
+
+        #[tokio::test]
+        async fn write_keeps_the_rest_of_the_comment() {
+            let server = MockServer::start().await;
+            mount_release(&server, "o/r", "v1.1.0").await;
+            mount_tag_resolution(&server, "o/r", "v1.1.0", NEW_SHA).await;
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/tags"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                    { "name": "v1.0.0", "commit": { "sha": OLD_SHA } }
+                ])))
+                .mount(&server)
+                .await;
+
+            let (dir, file) = repo_with_workflow(&format!(
+                "jobs:\n  test:\n    steps:\n      - uses: o/r@{OLD_SHA} # v1.0.0 # zizmor: ignore[unpinned-uses]\n      - uses: o/r@{OLD_SHA} # reviewed by the security team\n"
+            ));
+
+            let code = run_with_client(dir.path(), true, true, None, &client_for(&server))
+                .await
+                .unwrap();
+
+            assert_code(code, 0);
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                format!(
+                    "jobs:\n  test:\n    steps:\n      - uses: o/r@{NEW_SHA} # v1.1.0 # zizmor: ignore[unpinned-uses]\n      - uses: o/r@{NEW_SHA} # v1.1.0 # reviewed by the security team\n"
+                )
+            );
+        }
+
+        #[tokio::test]
+        async fn write_updates_versions_other_tools_wrote_without_a_sha_lookup() {
+            for (before, after) in [
+                ("tag=v1.0.0", "tag=v1.1.0"),
+                ("renovate: tag=v1.0.0", "renovate: tag=v1.1.0"),
+                ("pin@v1.0.0", "pin@v1.1.0"),
+                ("ratchet:o/r@v1.0.0", "ratchet:o/r@v1.1.0"),
+            ] {
+                let server = MockServer::start().await;
+                mount_release(&server, "o/r", "v1.1.0").await;
+                mount_tag_resolution(&server, "o/r", "v1.1.0", NEW_SHA).await;
+                Mock::given(method("GET"))
+                    .and(path("/repos/o/r/tags"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                    .expect(0)
+                    .mount(&server)
+                    .await;
+                let (dir, file) = repo_with_workflow(&format!(
+                    "jobs:\n  test:\n    steps:\n      - uses: o/r@{OLD_SHA} # {before}\n"
+                ));
+
+                let code = run_with_client(dir.path(), true, true, None, &client_for(&server))
+                    .await
+                    .unwrap();
+
+                assert_code(code, 0);
+                assert_eq!(
+                    std::fs::read_to_string(&file).unwrap(),
+                    format!("jobs:\n  test:\n    steps:\n      - uses: o/r@{NEW_SHA} # {after}\n")
+                );
+            }
         }
 
         #[tokio::test]

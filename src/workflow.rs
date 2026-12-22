@@ -5,6 +5,7 @@ use rustix::io::Errno;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -442,17 +443,73 @@ pub fn render_action_edits(edits: &[ActionEdit]) -> Result<Vec<(usize, String, S
         }
 
         if line_edits.len() == 1 && line_edits[0].block_style {
-            if let Some(comment) = find_yaml_comment(&output) {
-                output.truncate(comment);
-            }
-            let trimmed = output.trim_end().len();
-            output.truncate(trimmed);
-            output.push_str(" # ");
-            output.push_str(&line_edits[0].tag);
+            set_version_comment(&mut output, &line_edits[0].tag);
         }
         replacements.push((line_number, expected.clone(), output));
     }
     Ok(replacements)
+}
+
+/// Name `tag` in the trailing comment. Only the old version is replaced, since
+/// the rest can be a linter directive or the reason for the pin.
+fn set_version_comment(line: &mut String, tag: &str) {
+    let text = find_yaml_comment(line).map(|marker| {
+        let after = &line[marker + 1..];
+        (marker, line.len() - after.trim_start().len())
+    });
+    match text {
+        Some((marker, text)) if text < line.len() => match comment_version(&line[text..]) {
+            Some(version) => line.replace_range(text + version.start..text + version.end, tag),
+            None => line.insert_str(marker, &format!("# {tag} ")),
+        },
+        _ => {
+            line.truncate(text.map_or(line.len(), |(marker, _)| marker));
+            line.truncate(line.trim_end().len());
+            line.push_str(" # ");
+            line.push_str(tag);
+        }
+    }
+}
+
+/// What Renovate, ratchet and pin-github-action put before the version, as in
+/// `tag=v1.2.3`, `ratchet:owner/repo@v1` and `pin@v1`. Renovate also reads
+/// `pin v1`, but that can open a sentence.
+static VERSION_COMMENT_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:renovate\s*:\s*(?:pin\s+|tag\s*=\s*)?@?|tag\s*=\s*@?|pin\s*@|@",
+        r"|ratchet:[\w.-]+(?:/[\w.-]+)+@)",
+    ))
+    .unwrap()
+});
+
+/// Where the version is in a `uses:` comment that opens with one, after any
+/// prefix another tool writes.
+pub(crate) fn comment_version(comment: &str) -> Option<Range<usize>> {
+    let start = VERSION_COMMENT_PREFIX_RE
+        .find(comment)
+        .map_or(0, |prefix| prefix.end());
+    leading_version(&comment[start..]).map(|version| start..start + version.len())
+}
+
+/// The version that opens `comment`, as in `v1.2.3 (pinned)`. Text that only
+/// starts with a number, such as a date or `2 approvals`, has none.
+fn leading_version(comment: &str) -> Option<&str> {
+    let end = comment
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(comment.len());
+    let token = comment[..end].trim_end_matches([',', ';', ':', '.']);
+    let is_version = match token.strip_prefix('v') {
+        Some(rest) => rest.starts_with(|c: char| c.is_ascii_digit()),
+        None => {
+            let number = token.split(['-', '+']).next().unwrap_or_default();
+            let rest = comment[token.len()..].trim_start();
+            number
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+                && (number.contains('.') || (number == token && rest.is_empty()))
+        }
+    };
+    is_version.then_some(token)
 }
 
 fn candidate_uses_values_on_line(line: &str) -> Vec<UsesValue<'_>> {
@@ -1577,10 +1634,88 @@ jobs:
     }
 
     #[test]
-    fn pin_replaces_existing_comment() {
-        let line = "      - uses: actions/checkout@v3 # old comment";
-        let result = build_pinned_line(line, "abc123", "v4").unwrap();
-        assert_eq!(result, "      - uses: actions/checkout@abc123 # v4");
+    fn pin_replaces_only_the_version_in_a_comment() {
+        for (before, after) in [
+            ("# v3", "# v4"),
+            ("  #  v3.1.0-rc.1", "  #  v4"),
+            ("#v3", "#v4"),
+            ("# 3", "# v4"),
+            ("# v3 (pinned)", "# v4 (pinned)"),
+            ("# v3, not past v5", "# v4, not past v5"),
+            (
+                "# v3 # zizmor: ignore[unpinned-uses]",
+                "# v4 # zizmor: ignore[unpinned-uses]",
+            ),
+            (
+                "# zizmor: ignore[unpinned-uses]",
+                "# v4 # zizmor: ignore[unpinned-uses]",
+            ),
+            ("# tag=v3", "# tag=v4"),
+            ("# renovate: tag=v3.1.0", "# renovate: tag=v4"),
+            ("# renovate:pin v3.1.0", "# renovate:pin v4"),
+            ("# pin@v3", "# pin@v4"),
+            ("# pin @v3.1.0", "# pin @v4"),
+            ("# @v3.1.0", "# @v4"),
+            ("# ratchet:o/r@v3", "# ratchet:o/r@v4"),
+            (
+                "# ratchet:o/r/.github/workflows/a.yml@v3 # zizmor: ignore[x]",
+                "# ratchet:o/r/.github/workflows/a.yml@v4 # zizmor: ignore[x]",
+            ),
+            ("# ratchet:exclude", "# v4 # ratchet:exclude"),
+            ("# pin@main", "# v4 # pin@main"),
+            (
+                "# pin v3 until node 16 is gone",
+                "# v4 # pin v3 until node 16 is gone",
+            ),
+            (
+                "# last with node16 is tag=v3",
+                "# v4 # last with node16 is tag=v3",
+            ),
+            (
+                "# renovate: depName=o/r v3",
+                "# v4 # renovate: depName=o/r v3",
+            ),
+            ("# old comment", "# v4 # old comment"),
+            ("# é", "# v4 # é"),
+            ("# 2 approvals", "# v4 # 2 approvals"),
+            ("# 2026-01-05 review", "# v4 # 2026-01-05 review"),
+            ("#", "# v4"),
+            ("  ", "# v4"),
+        ] {
+            for quote in ["", "'"] {
+                let line = format!("      - uses: {quote}o/r@v3{quote} {before}");
+                let expected = format!("      - uses: {quote}o/r@abc123{quote} {after}");
+                let result = build_pinned_line(&line, "abc123", "v4").unwrap();
+                assert_eq!(result, expected, "{line}");
+                // The result is stable, so repeated updates do not pile up.
+                assert_eq!(
+                    build_pinned_line(&result, "abc123", "v4").unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leading_version_needs_a_whole_version() {
+        for (comment, version) in [
+            ("v6.0.2", Some("v6.0.2")),
+            ("v4.x", Some("v4.x")),
+            ("v6.0.2 (pinned by renovate)", Some("v6.0.2")),
+            ("v1.2.3-rc1 do not bump", Some("v1.2.3-rc1")),
+            ("v1.2.3, do not bump", Some("v1.2.3")),
+            ("1.2.3", Some("1.2.3")),
+            ("1.2.3+build", Some("1.2.3+build")),
+            ("4", Some("4")),
+            ("4 approvals", None),
+            ("2026-01-05", None),
+            ("1.5x faster", None),
+            ("pinned manually", None),
+            ("version 4", None),
+            ("", None),
+        ] {
+            assert_eq!(leading_version(comment), version, "{comment}");
+        }
     }
 
     #[test]
