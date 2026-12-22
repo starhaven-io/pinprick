@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
@@ -24,6 +25,7 @@ use oxc_ast::ast::{
 use oxc_parser::Parser;
 use oxc_semantic::{AstNodes, NodeId, Scoping, SemanticBuilder, SymbolFlags, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
+use sha2::{Digest, Sha256};
 
 use crate::audit_fetches::Reading;
 use crate::audit_shell::shell_words;
@@ -424,6 +426,7 @@ pub(crate) fn located_executions(
             native_modules: context.native_modules,
             patched_builtins: context.patched_builtins.clone(),
             calls: context.calls.clone(),
+            packages: context.packages.clone(),
         },
     })
     .unwrap_or_else(|| JavaScriptLocations {
@@ -435,13 +438,38 @@ pub(crate) fn located_executions(
 /// Parses and analyzes in a child process. No stack bounds nesting as deep
 /// as a source file can hold, and an overflow aborts the process, so a child
 /// that fails or outlives `WORKER_DEADLINE` gives no answer instead of
-/// ending the scan.
+/// ending the scan. Following dependencies asks again about every file each
+/// time it finds another, so answers are kept by request.
 fn in_worker<T: serde::de::DeserializeOwned>(request: &WorkerRequest) -> Option<T> {
+    type Answers = HashMap<[u8; 32], Option<Arc<[u8]>>>;
+    static ANSWERS: LazyLock<Mutex<Answers>> = LazyLock::new(Mutex::default);
+    const MAX_ANSWERS: usize = 4096;
+
+    let request = serde_json::to_vec(request).ok()?;
+    let key: [u8; 32] = Sha256::digest(&request).into();
+    let known = ANSWERS
+        .lock()
+        .ok()
+        .and_then(|answers| answers.get(&key).cloned());
+    let answer = known.unwrap_or_else(|| {
+        let answer = worker_answer(request).map(Arc::from);
+        if let Ok(mut answers) = ANSWERS.lock() {
+            if answers.len() >= MAX_ANSWERS {
+                answers.clear();
+            }
+            answers.insert(key, answer.clone());
+        }
+        answer
+    });
+    serde_json::from_slice(&answer?).ok()
+}
+
+/// What a worker process writes for a serialized `WorkerRequest`.
+fn worker_answer(request: Vec<u8>) -> Option<Vec<u8>> {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    let request = serde_json::to_vec(request).ok()?;
     let mut child = Command::new(std::env::current_exe().ok()?)
         .arg(WORKER_ARGUMENT)
         .stdin(Stdio::piped())
@@ -478,7 +506,7 @@ fn in_worker<T: serde::de::DeserializeOwned>(request: &WorkerRequest) -> Option<
     if !status?.success() || !matches!(written, Ok(Ok(()))) {
         return None;
     }
-    serde_json::from_slice(&output.ok()?.ok()?).ok()
+    output.ok()?.ok()
 }
 
 /// The worker side of `in_worker`.
@@ -2693,19 +2721,6 @@ type ResolvedExport<'a> = (Vec<NodeId>, Vec<(&'a str, ModuleExport)>);
 
 /// What an export may hold, and the modules it is passed on to.
 type ExportValues<'a> = (Vec<ExportValue<'a>>, Vec<(&'a str, ModuleExport)>);
-
-/// A specifier that loads one of the action's own files.
-fn relative_specifier(specifier: &str) -> Option<&str> {
-    is_relative_specifier(specifier).then_some(specifier)
-}
-
-/// The relative specifier a dynamic `import` loads.
-fn imported<'a>(import: &'a ImportExpression<'a>) -> Option<&'a str> {
-    match &import.source {
-        Expression::StringLiteral(literal) => literal.value.as_str().and_then(relative_specifier),
-        _ => None,
-    }
-}
 
 /// Built-in error constructors a `field_only` class may extend.
 const BUILTIN_ERRORS: &[&str] = &[
@@ -9091,7 +9106,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
                     continue;
                 }
                 AstKind::ImportExpression(import) => {
-                    if let Some(specifier) = imported(import)
+                    if let Some(specifier) = self.imported(import)
                         && !(matches!(
                             self.nodes.parent_kind(node.id()),
                             AstKind::AwaitExpression(_)
@@ -9139,6 +9154,9 @@ impl<'s, 'a> Analysis<'s, 'a> {
                 }
                 continue;
             };
+            if specifier == "@actions/exec" && self.runs_toolkit(callee) {
+                continue;
+            }
             let passed: Vec<_> = arguments
                 .iter()
                 .map(|argument| {
@@ -9205,6 +9223,15 @@ impl<'s, 'a> Analysis<'s, 'a> {
             }),
         );
         entries
+    }
+
+    /// Whether `executions` follows a call into the toolkit's exec package.
+    /// The package runs what its fields hold, which no analysis of its own
+    /// source can resolve.
+    fn runs_toolkit(&self, callee: &'a Expression<'a>) -> bool {
+        self.execution_alias(callee)
+            .or_else(|| self.callee_name(callee))
+            .is_some_and(|(_, name)| matches!(name, "exec" | "getExecOutput"))
     }
 
     /// The export a variable bound to a module holds, or `None` for the
@@ -9402,7 +9429,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
         false
     }
 
-    /// The relative specifier of a module a symbol holds, or holds a
+    /// The local specifier of a module a symbol holds, or holds a
     /// function or field of, when it is bound to one.
     fn module_binding(&self, symbol: SymbolId) -> Option<&'a str> {
         let declaration = self.scoping.symbol_declaration(symbol);
@@ -9444,7 +9471,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
     fn import_source(&self, specifier: NodeId) -> Option<&'a str> {
         match self.nodes.parent_kind(specifier) {
             AstKind::ImportDeclaration(import) => {
-                import.source.value.as_str().and_then(relative_specifier)
+                self.local_specifier(import.source.value.as_str()?)
             }
             _ => None,
         }
@@ -9470,7 +9497,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
             })
     }
 
-    /// The relative specifier of a module an expression is the object of:
+    /// The local specifier of a module an expression is the object of:
     /// `require` or an awaited dynamic `import` of one, a namespace or
     /// default import of one, an interop helper's copy of one, or a
     /// variable only ever holding one.
@@ -9482,7 +9509,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
         if let Expression::AwaitExpression(awaited) = expression.get_inner_expression()
             && let Expression::ImportExpression(import) = awaited.argument.get_inner_expression()
         {
-            return imported(import);
+            return self.imported(import);
         }
         match inner(expression) {
             Expression::CallExpression(call) => self.required(call).or_else(|| {
@@ -9531,14 +9558,30 @@ impl<'s, 'a> Analysis<'s, 'a> {
             })
     }
 
-    /// The relative specifier a `require` call loads.
+    /// A specifier that loads one of the action's own files, or a package the
+    /// repository vendors.
+    fn local_specifier(&self, specifier: &'a str) -> Option<&'a str> {
+        (is_relative_specifier(specifier)
+            || self.context.packages.iter().any(|known| known == specifier))
+        .then_some(specifier)
+    }
+
+    /// The local specifier a dynamic `import` loads.
+    fn imported(&self, import: &'a ImportExpression<'a>) -> Option<&'a str> {
+        match &import.source {
+            Expression::StringLiteral(literal) => self.local_specifier(literal.value.as_str()?),
+            _ => None,
+        }
+    }
+
+    /// The local specifier a `require` call loads.
     fn required(&self, call: &'a CallExpression<'a>) -> Option<&'a str> {
         if !self.is_global(&call.callee, "require") {
             return None;
         }
         match call.arguments.first().and_then(Argument::as_expression) {
             Some(Expression::StringLiteral(literal)) => {
-                literal.value.as_str().and_then(relative_specifier)
+                self.local_specifier(literal.value.as_str()?)
             }
             _ => None,
         }

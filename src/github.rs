@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Cloning is cheap: `reqwest::Client` shares its connection pool across
@@ -36,6 +37,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 const LIST_PAGE_SIZE: usize = 100;
 const MAX_LIST_PAGES: usize = 10;
+
+const MAX_BATCHED_FILES: usize = 50;
 
 /// Cap on annotated tags pointing at other annotated tags, one request each.
 const MAX_TAG_DEPTH: usize = 10;
@@ -131,6 +134,30 @@ pub struct RepoTree {
     pub truncated: bool,
 }
 
+impl TreeEntry {
+    /// A symlink is a blob too, holding only the path it points at.
+    pub fn is_regular_file(&self) -> bool {
+        self.entry_type == "blob" && matches!(self.mode.as_str(), "100644" | "100755")
+    }
+}
+
+#[derive(Deserialize)]
+struct FileBatch {
+    data: FileBatchData,
+}
+
+#[derive(Deserialize)]
+struct FileBatchData {
+    repository: HashMap<String, Option<BatchedFile>>,
+}
+
+#[derive(Deserialize)]
+struct BatchedFile {
+    text: Option<String>,
+    #[serde(rename = "byteSize")]
+    byte_size: Option<usize>,
+}
+
 #[derive(Deserialize)]
 struct Repository {
     archived: bool,
@@ -141,6 +168,8 @@ pub struct TreeEntry {
     pub path: String,
     #[serde(rename = "type")]
     pub entry_type: String,
+    #[serde(default)]
+    pub mode: String,
 }
 
 #[derive(Deserialize)]
@@ -587,6 +616,78 @@ impl GitHubClient {
             entries: tree.tree,
             truncated: tree.truncated,
         })
+    }
+
+    /// Fetch regular files at a commit many at a time, by path. An action can
+    /// load over a hundred, and an Actions token allows a repository 1,000
+    /// REST requests an hour. A file that is missing here, for any reason, has
+    /// to come from [`Self::fetch_file`].
+    pub async fn fetch_files(
+        &self,
+        owner: &str,
+        repo: &str,
+        paths: &[&str],
+        sha: &str,
+    ) -> HashMap<String, String> {
+        let mut files = HashMap::new();
+        for batch in paths.chunks(MAX_BATCHED_FILES) {
+            // One file costs a request either way.
+            if batch.len() > 1
+                && let Ok(found) = self.fetch_file_batch(owner, repo, batch, sha).await
+            {
+                files.extend(found);
+            }
+        }
+        files
+    }
+
+    async fn fetch_file_batch(
+        &self,
+        owner: &str,
+        repo: &str,
+        paths: &[&str],
+        sha: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let mut parameters = "$owner: String!, $repo: String!".to_string();
+        let mut fields = String::new();
+        let mut variables = serde_json::Map::new();
+        variables.insert("owner".into(), owner.into());
+        variables.insert("repo".into(), repo.into());
+        for (index, path) in paths.iter().enumerate() {
+            parameters.push_str(&format!(", $f{index}: String!"));
+            fields.push_str(&format!(
+                " f{index}: object(expression: $f{index}) {{ ... on Blob {{ text byteSize }} }}"
+            ));
+            variables.insert(format!("f{index}"), format!("{sha}:{path}").into());
+        }
+        let query = format!(
+            "query({parameters}) {{ repository(owner: $owner, name: $repo) {{{fields} }} }}"
+        );
+        let resp = self
+            .client
+            .post(format!("{}/graphql", self.base))
+            .header(USER_AGENT, "pinprick")
+            .header(AUTHORIZATION, format!("Bearer {}", self.token))
+            .header(ACCEPT, ACCEPT_JSON)
+            .json(&serde_json::json!({ "query": query, "variables": variables }))
+            .send()
+            .await
+            .context("GitHub API request failed")?;
+        ensure_success(&resp, format!("fetching files of {owner}/{repo}@{sha}"))?;
+        let batch: FileBatch =
+            serde_json::from_slice(&read_capped(resp).await?).context("parsing files")?;
+        let mut files = batch.data.repository;
+        Ok(paths
+            .iter()
+            .enumerate()
+            .filter_map(|(index, path)| {
+                let file = files.remove(&format!("f{index}"))??;
+                let text = file.text?;
+                // Text cut short or decoded with replacements is not the file.
+                (file.byte_size == Some(text.len()) && !text.contains(char::REPLACEMENT_CHARACTER))
+                    .then(|| ((*path).to_string(), text))
+            })
+            .collect())
     }
 
     /// Fetch raw file content from a repo at a given ref.
@@ -1232,6 +1333,62 @@ mod tests {
                 .fetch_file("o", "r", "index.js", "sha")
                 .await;
             assert!(result.unwrap_err().to_string().contains("not UTF-8"));
+        }
+
+        #[tokio::test]
+        async fn fetch_files_leaves_out_what_is_not_the_exact_file() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/graphql"))
+                .and(header("authorization", "Bearer test-token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "data": { "repository": {
+                        "f0": { "text": "é\n", "byteSize": 3 },
+                        "f1": { "text": "cut", "byteSize": 900 },
+                        "f2": { "text": "\u{fffd}", "byteSize": 3 },
+                        "f3": { "text": null, "byteSize": 4 },
+                        "f4": null,
+                        "f5": {},
+                    } }
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let files = client_for(&server)
+                .await
+                .fetch_files("o", "r", &["a \"b.js", "1", "2", "3", "4", "5"], "sha")
+                .await;
+            assert_eq!(files, HashMap::from([("a \"b.js".into(), "é\n".into())]));
+
+            let request = &server.received_requests().await.unwrap()[0];
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["variables"]["f0"], "sha:a \"b.js");
+            assert!(!body["query"].as_str().unwrap().contains("b.js"));
+        }
+
+        #[tokio::test]
+        async fn fetch_files_sends_bounded_batches() {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/graphql"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "data": null, "errors": [{ "type": "RATE_LIMITED" }]
+                })))
+                .expect(2)
+                .mount(&server)
+                .await;
+
+            let paths: Vec<String> = (0..2 * MAX_BATCHED_FILES + 1)
+                .map(|index| index.to_string())
+                .collect();
+            let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+            // The last file is alone in its batch, so it is left to one request.
+            let files = client_for(&server)
+                .await
+                .fetch_files("o", "r", &paths, "sha")
+                .await;
+            assert!(files.is_empty());
         }
 
         #[tokio::test]

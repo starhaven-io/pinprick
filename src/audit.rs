@@ -2346,8 +2346,11 @@ fn is_bundled_javascript_source(source_file: &str, content: &str) -> bool {
     let path = source_file
         .rsplit_once(" (")
         .map_or(source_file, |(_, path)| path.trim_end_matches(')'));
+    // A vendored package is the library code a bundler would put in `dist`.
     path.ends_with(".min.js")
-        || path.split(['/', '\\']).any(|component| component == "dist")
+        || path
+            .split(['/', '\\'])
+            .any(|component| matches!(component, "dist" | "node_modules"))
         || has_esbuild_bundle_prelude(content)
 }
 
