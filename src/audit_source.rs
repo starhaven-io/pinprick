@@ -243,6 +243,8 @@ fn cap_targets_prioritizing_entrypoints<T>(
 pub(crate) enum SourceFileKind {
     ActionYml,
     WorkflowYml,
+    /// A `package.json`, read for the files it maps specifiers to.
+    PackageManifest,
     JavaScript,
     Python,
     Shell,
@@ -1026,6 +1028,29 @@ async fn fetch_remote_source_files(
     (contents, complete, total_bytes)
 }
 
+/// Where each package of a local `node_modules` keeps its manifest, which is
+/// enough to tell that a load reaches unscanned code. Only names are listed,
+/// so a linked directory needs no containment.
+fn vendored_manifests(node_modules: &Path) -> Vec<PathBuf> {
+    let children = |directory: &Path| {
+        std::fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .collect::<Vec<_>>()
+    };
+    children(node_modules)
+        .into_iter()
+        .flat_map(|path| {
+            let scope = path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('@'));
+            if scope { children(&path) } else { vec![path] }
+        })
+        .map(|package| package.join("package.json"))
+        .collect()
+}
+
 fn collect_local_source_files(action_dir: &Path) -> Result<LocalSourceCollection> {
     fn visit(
         dir: &Path,
@@ -1049,6 +1074,9 @@ fn collect_local_source_files(action_dir: &Path) -> Result<LocalSourceCollection
                 .replace('\\', "/");
 
             if is_vendored_path(&relative) {
+                if path.file_name().is_some_and(|name| name == "node_modules") {
+                    available.extend(vendored_manifests(&path));
+                }
                 continue;
             }
 
@@ -1236,6 +1264,7 @@ fn follow_source_dependencies(
                 .map(|locations| (path.clone(), locations))
         })
         .collect();
+    let packages = PackageFiles::of(&available, &sources);
     let mut unresolved_javascript = Vec::new();
     // `NODE_OPTIONS` can make a process load a file before the action's own,
     // which this does not follow and which could replace the platform.
@@ -1293,6 +1322,10 @@ fn follow_source_dependencies(
                         & include_remote_javascript_dependency(
                             &available, targets, &path, &specifier,
                         );
+                }
+                for specifier in &loads.packages {
+                    complete &= !relocated.contains(&path)
+                        & include_package_module(&available, &packages, targets, &path, specifier);
                 }
                 for chunks in &loads.chunks {
                     complete &= !relocated.contains(&path)
@@ -1552,7 +1585,9 @@ fn follow_source_dependencies(
                     );
                 }
             }
-            SourceFileKind::ActionYml | SourceFileKind::WorkflowYml => {}
+            SourceFileKind::ActionYml
+            | SourceFileKind::WorkflowYml
+            | SourceFileKind::PackageManifest => {}
         }
     }
     DependencyScan {
@@ -2146,6 +2181,27 @@ fn stage_located_executions(
             return None;
         }
         Interpreter::Other => {
+            let evaluates = program == "eval"
+                || program.eq_ignore_ascii_case("iex")
+                || program.eq_ignore_ascii_case("Invoke-Expression");
+            if evaluates && scan.depth < MAX_LOCATION_DEPTH {
+                let code = stage[index + 1..].join(" ");
+                // What a substitution prints is not known here, and its own
+                // commands are already followed.
+                if !code.contains("$(") && !code.contains('`') {
+                    shell_script_executions(
+                        &code,
+                        program != "eval",
+                        ShellScan {
+                            depth: scan.depth + 1,
+                            ..scan
+                        },
+                        ShellLocationState::starting_in(directory.clone()),
+                        executions,
+                    );
+                }
+                return None;
+            }
             dynamic_program_operands(program, &stage[index + 1..], executions);
             // A program named by a relative path runs from the current directory.
             if program.contains('/') && !program.starts_with(['/', '~']) {
@@ -2523,10 +2579,11 @@ pub(crate) fn shell_script_executions(
     mut state: ShellLocationState,
     executions: &mut Vec<LocatedExecution>,
 ) {
+    let content = restore_search_path_name(content);
     let content = if powershell {
         content.replace('\\', "/")
     } else {
-        content.to_string()
+        content.into_owned()
     };
     let mut frames: Vec<ShellFrame> = Vec::new();
     let mut chain: Option<ShellLocationState> = None;
@@ -2739,6 +2796,43 @@ fn extends_search_path(command: &str, powershell: bool, directory: &LocatedDirec
             } else {
                 SEARCH_PATH_ASSIGNMENT_RE.is_match(command)
             })
+}
+
+/// Names a script gives the file that extends later steps' `PATH`, written
+/// back as the runner's own name so the checks for it apply.
+fn restore_search_path_name(content: &str) -> std::borrow::Cow<'_, str> {
+    static ALIAS_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"(?i)(?:^|[\s;&|(])\$?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*["']?"#,
+            r#"(?:\$\{?(?:env:)?GITHUB_PATH\b\}?|\$\{\{\s*github\.path\s*\}\})["']?(?:[\s;&|)]|$)"#,
+        ))
+        .unwrap()
+    });
+    let mut content = std::borrow::Cow::Borrowed(content);
+    if !SEARCH_PATH_FILE_RE.is_match(&content) {
+        return content;
+    }
+    // A name may be passed on to another.
+    for _ in 0..4 {
+        let mut names: Vec<String> = ALIAS_RE
+            .captures_iter(&content)
+            .map(|alias| alias["name"].to_string())
+            .filter(|name| !name.eq_ignore_ascii_case("GITHUB_PATH"))
+            .collect();
+        names.sort();
+        names.dedup();
+        if names.is_empty() {
+            break;
+        }
+        let uses = Regex::new(&format!(r"\$(?:(?:{0})\b|\{{(?:{0})\}})", names.join("|")))
+            .expect("names are plain identifiers");
+        let restored = uses.replace_all(&content, "$${GITHUB_PATH}").into_owned();
+        if restored == *content {
+            break;
+        }
+        content = std::borrow::Cow::Owned(restored);
+    }
+    content
 }
 
 /// Applies one simple command to the state and records its executions.
@@ -5107,6 +5201,169 @@ fn javascript_module_path(
     }
 }
 
+/// What the action's repository holds of the packages its files load.
+struct PackageFiles<'a> {
+    /// `node_modules` entries, by path.
+    vendored: HashSet<&'a str>,
+    /// The manifests read so far, without a value where one does not parse.
+    manifests: HashMap<String, Option<serde_json::Value>>,
+}
+
+impl<'a> PackageFiles<'a> {
+    fn of(available: &HashSet<&'a str>, sources: &[(String, SourceFileKind, String)]) -> Self {
+        let vendored = available
+            .iter()
+            .flat_map(|path| {
+                path.match_indices("node_modules/")
+                    .filter(|(start, _)| *start == 0 || path[..*start].ends_with('/'))
+                    .map(|(start, marker)| {
+                        let entry = start + marker.len();
+                        &path[..entry + package_name(&path[entry..]).len()]
+                    })
+            })
+            .collect();
+        let manifests = sources
+            .iter()
+            .filter(|(_, kind, _)| *kind == SourceFileKind::PackageManifest)
+            .map(|(path, _, content)| (path.clone(), serde_json::from_str(content).ok()))
+            .collect();
+        Self {
+            vendored,
+            manifests,
+        }
+    }
+
+    /// Whether `source` loads the package from a `node_modules` directory
+    /// the repository holds, which is not scanned.
+    fn vendors(&self, source: &str, specifier: &str) -> bool {
+        let entry = format!("node_modules/{}", package_name(specifier));
+        !self.vendored.is_empty()
+            && enclosing_directories(source).any(|directory| {
+                self.vendored
+                    .contains(join_path(directory, &entry).as_str())
+            })
+    }
+}
+
+/// The package a specifier or a path below `node_modules` starts with.
+fn package_name(specifier: &str) -> &str {
+    let names = if specifier.starts_with('@') { 2 } else { 1 };
+    specifier
+        .match_indices('/')
+        .nth(names - 1)
+        .map_or(specifier, |(end, _)| &specifier[..end])
+}
+
+/// The directories a file is in, innermost first, ending with the root.
+fn enclosing_directories(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path_parent(path)), |directory| {
+        (!directory.is_empty()).then(|| path_parent(directory))
+    })
+}
+
+fn join_path(directory: &str, name: &str) -> String {
+    if directory.is_empty() {
+        name.to_string()
+    } else {
+        format!("{directory}/{name}")
+    }
+}
+
+/// Includes the files a `#name` import, or a package's import of itself by
+/// name, reaches through the nearest `package.json`.
+fn include_package_module(
+    available: &HashSet<&str>,
+    packages: &PackageFiles,
+    targets: &mut Vec<(String, SourceFileKind)>,
+    source: &str,
+    specifier: &str,
+) -> bool {
+    if packages.vendors(source, specifier) {
+        return false;
+    }
+    let Some(manifest_path) = enclosing_directories(source)
+        .map(|directory| join_path(directory, "package.json"))
+        .find(|path| available.contains(path.as_str()))
+    else {
+        return !specifier.starts_with('#');
+    };
+    let manifest = match packages.manifests.get(&manifest_path) {
+        Some(Some(manifest)) => manifest,
+        Some(None) => return false,
+        None => {
+            // The next pass has read it.
+            push_unique_source_target(targets, manifest_path, SourceFileKind::PackageManifest);
+            return true;
+        }
+    };
+    let files = if specifier.starts_with('#') {
+        mapped_modules(&manifest["imports"], specifier)
+    } else {
+        let name = package_name(specifier);
+        if manifest["name"].as_str() != Some(name) {
+            return true;
+        }
+        mapped_modules(
+            &manifest["exports"],
+            &format!(".{}", &specifier[name.len()..]),
+        )
+    };
+    // A condition may name a file only a build or a publish makes, but one of
+    // them has to be here.
+    let mut found = files.is_empty();
+    let mut complete = true;
+    for file in files {
+        if !file.starts_with("./") {
+            found = true;
+            complete &= !packages.vendors(source, &file);
+        } else if normalize_action_entrypoint_path(path_parent(&manifest_path), &file)
+            .is_some_and(|path| available.contains(path.as_str()))
+        {
+            found = true;
+            complete &=
+                include_remote_javascript_dependency(available, targets, &manifest_path, &file);
+        }
+    }
+    found && complete
+}
+
+/// Every file a manifest's `imports` or `exports` may map `name` to, whatever
+/// the conditions.
+fn mapped_modules(field: &serde_json::Value, name: &str) -> Vec<String> {
+    fn files(value: &serde_json::Value, matched: &str, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(file) => found.push(file.replace('*', matched)),
+            serde_json::Value::Array(values) => {
+                values.iter().for_each(|value| files(value, matched, found));
+            }
+            serde_json::Value::Object(conditions) => conditions
+                .values()
+                .for_each(|value| files(value, matched, found)),
+            _ => {}
+        }
+    }
+
+    let mut found = Vec::new();
+    match field.as_object() {
+        Some(names) if names.keys().all(|key| key.starts_with(['.', '#'])) => {
+            for (pattern, value) in names {
+                let matched = match pattern.split_once('*') {
+                    Some((before, after)) => name
+                        .strip_prefix(before)
+                        .and_then(|rest| rest.strip_suffix(after)),
+                    None => (pattern == name).then_some(""),
+                };
+                if let Some(matched) = matched {
+                    files(value, matched, &mut found);
+                }
+            }
+        }
+        _ if name == "." => files(field, "", &mut found),
+        _ => {}
+    }
+    found
+}
+
 /// Records a call `source` makes into another of the action's JavaScript
 /// files, so that file is scanned with those arguments bound to what it
 /// exports. A call into a file that is not one fails closed.
@@ -5413,7 +5670,11 @@ fn dockerfile_located_executions(
     let mut entrypoint: Option<Vec<String>> = None;
     let mut command: Option<Vec<String>> = None;
     let mut executions = Vec::new();
-    for (_, line) in crate::audit_shell::join_docker_continuations(content) {
+    let documents: HashMap<usize, Vec<(usize, String)>> =
+        crate::audit_shell::docker_run_documents(content)
+            .into_iter()
+            .collect();
+    for (start, line) in crate::audit_shell::join_docker_continuations(content) {
         let line = line.trim_start();
         let Some((instruction, arguments)) = line.split_once(char::is_whitespace) else {
             continue;
@@ -5481,9 +5742,16 @@ fn dockerfile_located_executions(
                     },
                     |words| vec![words],
                 );
-                for command in &commands {
+                let documents = documents.get(&start).map(Vec::as_slice).unwrap_or_default();
+                let scripts = documents
+                    .iter()
+                    .flat_map(|(_, script)| {
+                        crate::audit_shell::script_commands(script, false).commands
+                    })
+                    .map(|command| shell_words(&command.text));
+                for command in commands.into_iter().chain(scripts) {
                     image_command_executions(
-                        command,
+                        &command,
                         &copies,
                         &workdir,
                         available,
@@ -5882,6 +6150,18 @@ pub(crate) fn scan_local_action_source_graph(
 ) -> Result<(ActionScanStatus, Vec<ActionRef>)> {
     let action_dir = local_action_dir(repo_root, action)?;
     let (mut targets, mut available, mut complete) = collect_local_source_files(&action_dir)?;
+    // Node looks for packages in every directory above a file.
+    for directory in action_dir
+        .ancestors()
+        .skip(1)
+        .take_while(|directory| directory.starts_with(repo_root))
+    {
+        let manifest = directory.join("package.json");
+        if manifest.is_file() {
+            available.push(manifest);
+        }
+        available.extend(vendored_manifests(&directory.join("node_modules")));
+    }
     let initial_len = targets.len();
     let mut contexts = HashMap::new();
     let mut relocated = HashSet::new();
@@ -6011,11 +6291,14 @@ pub(crate) fn scan_local_action_source_graph(
                     complete = false;
                 }
             },
+            SourceFileKind::PackageManifest => {}
             SourceFileKind::JavaScript => {
                 scan_js_content(&content, &source_label, &action.path, collector, config);
+                complete &= !std::mem::take(&mut collector.unread_source);
             }
             SourceFileKind::Python => {
                 scan_py_content(&content, &source_label, &action.path, collector, config);
+                complete &= !std::mem::take(&mut collector.unread_source);
             }
             SourceFileKind::Shell => {
                 scan_shell_content(&content, &source_label, 0, &action.path, collector, config);
@@ -6260,11 +6543,14 @@ async fn scan_one_action_source(
                     complete = false;
                 }
             },
+            SourceFileKind::PackageManifest => {}
             SourceFileKind::JavaScript => {
                 scan_js_content(&content, &source_label, &action_name, collector, config);
+                complete &= !std::mem::take(&mut collector.unread_source);
             }
             SourceFileKind::Python => {
                 scan_py_content(&content, &source_label, &action_name, collector, config);
+                complete &= !std::mem::take(&mut collector.unread_source);
             }
             SourceFileKind::Shell => {
                 scan_shell_content(&content, &source_label, 0, &action_name, collector, config);
@@ -6426,9 +6712,10 @@ fn helper_sources_fetch<'a>(
             SourceFileKind::Shell => scan_shell_content(content, "", 0, "", &mut scratch, config),
             SourceFileKind::ActionYml
             | SourceFileKind::WorkflowYml
+            | SourceFileKind::PackageManifest
             | SourceFileKind::Dockerfile => return false,
         }
-        scratch.has_matches()
+        scratch.has_matches() || scratch.unread_source
     })
 }
 
@@ -9857,7 +10144,10 @@ runs:
             })
             .collect();
         assert_eq!(paths, vec!["action.yml"]);
-        assert_eq!(available.len(), 5);
+        let relative = |path: &str| available.contains(&action_dir.join(path));
+        assert_eq!(available.len(), 6);
+        assert!(relative("node_modules/dep/package.json"));
+        assert!(!relative("node_modules/dep/index.js"));
     }
 
     #[test]
@@ -10181,7 +10471,8 @@ runs:
             let status =
                 scan_local_action_source(dir.path(), &action, &mut collector, &DEFAULT_CONFIG)
                     .unwrap();
-            assert_eq!(status, ActionScanStatus::Complete, "{source}");
+            // The dependency's own code runs too, and is not scanned.
+            assert_eq!(status, ActionScanStatus::Incomplete, "{source}");
             assert!(
                 collector
                     .findings

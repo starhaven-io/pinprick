@@ -8,7 +8,7 @@
 
 use crate::audit_patterns::{URL_RE, git_clone_has_pinned_ref, has_checksum_verify};
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 static INLINE_DIGEST_RE: LazyLock<Regex> =
@@ -46,6 +46,7 @@ pub(crate) fn join_docker_continuations(content: &str) -> Vec<(usize, String)> {
 fn join_source_continuations(content: &str, dockerfile: bool) -> Vec<(usize, String)> {
     let mut out: Vec<(usize, String)> = Vec::new();
     let mut pending: Option<(usize, String)> = None;
+    let mut grouped_lines = 0;
     for (i, raw) in content.lines().enumerate() {
         // Docker removes full comment lines before resolving continuations.
         if dockerfile && is_shell_comment_line(raw) {
@@ -57,9 +58,11 @@ fn join_source_continuations(content: &str, dockerfile: bool) -> Vec<(usize, Str
         // into the comment would hide it from the scan.
         let backslash_continuation = trimmed_end.ends_with('\\');
         let operator_continuation = ends_with_pipeline_operator(trimmed_end);
-        let is_continuation = (backslash_continuation || operator_continuation)
-            && !(pending.is_none() && is_shell_comment_line(raw));
-        let body = if backslash_continuation {
+        let backtick_continuation = !dockerfile && ends_with_powershell_continuation(trimmed_end);
+        let mut is_continuation =
+            (backslash_continuation || operator_continuation || backtick_continuation)
+                && !(pending.is_none() && is_shell_comment_line(raw));
+        let body = if backslash_continuation || backtick_continuation {
             &trimmed_end[..trimmed_end.len() - 1]
         } else {
             raw
@@ -69,9 +72,32 @@ fn join_source_continuations(content: &str, dockerfile: bool) -> Vec<(usize, Str
                 buf.push(' ');
                 buf.push_str(body.trim());
             }
+            // PowerShell 7 also continues a command at a line's leading pipe.
+            None if !dockerfile
+                && raw.trim_start().starts_with('|')
+                && !raw.trim_start().starts_with("||")
+                && out
+                    .last()
+                    .is_some_and(|(_, line)| POWERSHELL_FETCH_RE.is_match(line)) =>
+            {
+                pending = out
+                    .pop()
+                    .map(|(start, line)| (start, format!("{line} {}", body.trim())));
+            }
             None => {
+                grouped_lines = 0;
                 pending = Some((i, body.to_string()));
             }
+        }
+        if !is_continuation
+            && !dockerfile
+            && grouped_lines < MAX_GROUPED_LINES
+            && pending
+                .as_ref()
+                .is_some_and(|(_, line)| powershell_fetch_leaves_group_open(line))
+        {
+            grouped_lines += 1;
+            is_continuation = true;
         }
         if !is_continuation && let Some((start, buf)) = pending.take() {
             out.push((start, buf));
@@ -81,6 +107,122 @@ fn join_source_continuations(content: &str, dockerfile: bool) -> Vec<(usize, Str
         out.push(p);
     }
     out
+}
+
+/// A PowerShell fetch or the cmdlets that run what one returns.
+static POWERSHELL_FETCH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:Invoke-WebRequest|iwr|Invoke-RestMethod|irm|Start-BitsTransfer|DownloadFile|DownloadString|Install-Module|Install-Script|Invoke-Expression|iex)\b|\[scriptblock\]::Create",
+    )
+    .unwrap()
+});
+
+/// Lines an open PowerShell group may take in, so that one stray parenthesis
+/// cannot join the rest of a script.
+const MAX_GROUPED_LINES: usize = 20;
+
+/// A Dockerfile `RUN` instruction's here-documents, each with the 0-based line
+/// its text starts at, by the line the instruction starts at.
+pub(crate) fn docker_run_documents(content: &str) -> Vec<(usize, Vec<(usize, String)>)> {
+    let physical: Vec<&str> = content.lines().collect();
+    let mut runs = Vec::new();
+    let mut resume = 0;
+    for (start, line) in join_docker_continuations(content) {
+        // A here-document's own lines are no instructions.
+        if start < resume
+            || !line
+                .split_whitespace()
+                .next()
+                .is_some_and(|instruction| instruction.eq_ignore_ascii_case("RUN"))
+        {
+            continue;
+        }
+        let code: Vec<char> = line.chars().collect();
+        let mut nesting = ShellNesting::default();
+        let mut delimiters = Vec::new();
+        let mut index = 0;
+        while index < code.len() {
+            if nesting.in_code() && code[index] == '<' && code.get(index + 1) == Some(&'<') {
+                if code.get(index + 2) == Some(&'<') {
+                    index += 3;
+                    continue;
+                }
+                if let Some((delimiter, strips_tabs, end)) = document_delimiter(&code, index + 2) {
+                    delimiters.push((delimiter, strips_tabs));
+                    index = end;
+                    continue;
+                }
+            }
+            index = nesting.advance(&code, index, false);
+        }
+        // The text follows the instruction's last physical line.
+        let mut next = start;
+        while physical.get(next).is_some_and(|line| {
+            let line = line.trim_end();
+            line.ends_with('\\') || ends_with_pipeline_operator(line) || is_shell_comment_line(line)
+        }) {
+            next += 1;
+        }
+        next += 1;
+        let mut documents = Vec::new();
+        for (delimiter, strips_tabs) in delimiters {
+            let strip = |line: &str| -> String {
+                if strips_tabs {
+                    line.trim_start_matches('\t').to_string()
+                } else {
+                    line.to_string()
+                }
+            };
+            let Some(length) = physical
+                .get(next..)
+                .and_then(|lines| lines.iter().position(|line| strip(line) == delimiter))
+            else {
+                // Without an end, what follows is read as instructions.
+                break;
+            };
+            let text: Vec<String> = physical[next..next + length]
+                .iter()
+                .map(|line| strip(line))
+                .collect();
+            documents.push((next, text.join("\n")));
+            next += length + 1;
+        }
+        if !documents.is_empty() {
+            resume = next;
+            runs.push((start, documents));
+        }
+    }
+    runs
+}
+
+/// PowerShell continues a line at a final backtick. A POSIX line that ends
+/// the same way opens a substitution, whose first command follows.
+fn ends_with_powershell_continuation(line: &str) -> bool {
+    line.strip_suffix('`').is_some_and(|line| {
+        line.ends_with(char::is_whitespace) && line.matches('`').count().is_multiple_of(2)
+    })
+}
+
+/// Whether a PowerShell fetch on `line` still waits for a closing parenthesis.
+fn powershell_fetch_leaves_group_open(line: &str) -> bool {
+    if !line.contains('(') || is_shell_comment_line(line) || !POWERSHELL_FETCH_RE.is_match(line) {
+        return false;
+    }
+    let mut quote = None;
+    let mut open = 0usize;
+    for character in line.chars() {
+        match quote {
+            Some(closing) if character == closing => quote = None,
+            Some(_) => {}
+            None => match character {
+                '\'' | '"' => quote = Some(character),
+                '(' => open += 1,
+                ')' => open = open.saturating_sub(1),
+                _ => {}
+            },
+        }
+    }
+    open > 0
 }
 
 fn ends_with_pipeline_operator(line: &str) -> bool {
@@ -456,7 +598,15 @@ pub(crate) fn script_commands(script: &str, powershell: bool) -> ScriptCommands 
         }
         if nesting.stack.is_empty() {
             let doubled = matches!(character, '&' | '|') && next == Some(character);
-            if matches!(character, ';' | '\n') || doubled {
+            // `&>`, `>&`, `<&` and `|&` redirect rather than end a command.
+            let background = !powershell
+                && character == '&'
+                && !doubled
+                && next != Some('>')
+                && !index
+                    .checked_sub(1)
+                    .is_some_and(|previous| matches!(code[previous], '>' | '<' | '|'));
+            if matches!(character, ';' | '\n') || doubled || background {
                 index += 1 + usize::from(doubled);
                 let text = current.text.trim();
                 // An operator at the end of a line continues it.
@@ -514,6 +664,219 @@ pub(crate) fn command_substitutions(command: &str, powershell: bool) -> Vec<Stri
         bodies.push(code[start.min(end)..end].iter().collect());
     }
     bodies
+}
+
+/// One level of a script: its own pipelines, and the text nested in them.
+#[derive(Default)]
+struct ScriptLayer {
+    /// Each command's pipeline stages.
+    commands: Vec<Vec<String>>,
+    /// The scripts in its groups and substitutions.
+    scripts: Vec<String>,
+    /// The contents of its quoted strings and parameter expansions.
+    strings: Vec<String>,
+    /// Whether every quote and substitution ends.
+    closed: bool,
+}
+
+fn script_layer(script: &str) -> ScriptLayer {
+    let code: Vec<char> = script.chars().collect();
+    let groups = command_groups(&code);
+    let mut layer = ScriptLayer::default();
+    let mut stages: Vec<String> = Vec::new();
+    let mut stage = String::new();
+    let mut nesting = ShellNesting::default();
+    // Where the outermost quote or expansion opened, and whether it is a script.
+    let mut opened: Option<(usize, bool)> = None;
+    let mut index = 0;
+    while let Some(&character) = code.get(index) {
+        let next = code.get(index + 1).copied();
+        let outside = nesting.stack.is_empty();
+        if outside {
+            if let Some(&close) = groups.get(&index) {
+                // `name=(…)` lists an array's words.
+                if index == 0 || code[index - 1] != '=' {
+                    layer.scripts.push(code[index + 1..close].iter().collect());
+                }
+                stage.extend(&code[index..=close]);
+                index = close + 1;
+                continue;
+            }
+            let previous = index.checked_sub(1).map(|previous| code[previous]);
+            let (ends_command, length) = match character {
+                ';' | '\n' => (true, 1),
+                '&' if next == Some('&') => (true, 2),
+                '|' if next == Some('|') => (true, 2),
+                '&' if next != Some('>') && !matches!(previous, Some('>' | '<')) => (true, 1),
+                '|' => (false, 1 + usize::from(next == Some('&'))),
+                _ => (false, 0),
+            };
+            if length > 0 {
+                push_shell_part(&mut stages, &mut stage);
+                if ends_command && !stages.is_empty() {
+                    layer.commands.push(std::mem::take(&mut stages));
+                }
+                index += length;
+                continue;
+            }
+        }
+        let end = nesting.advance(&code, index, false);
+        if outside {
+            match character {
+                '\'' if !nesting.unterminated => layer
+                    .strings
+                    .push(code[index + 1..end - 1].iter().collect()),
+                '"' => opened = Some((end, false)),
+                '`' => opened = Some((end, true)),
+                '$' if next == Some('(') => opened = Some((end, true)),
+                '$' if next == Some('{') => opened = Some((end, false)),
+                _ => {}
+            }
+        }
+        if nesting.stack.is_empty()
+            && let Some((start, is_script)) = opened.take()
+        {
+            let body: String = code[start..(end - 1).max(start)].iter().collect();
+            if is_script {
+                layer.scripts.push(body);
+            } else {
+                layer.strings.push(body.replace("\\\"", "\""));
+            }
+        }
+        stage.extend(&code[index..end]);
+        index = end;
+    }
+    push_shell_part(&mut stages, &mut stage);
+    if !stages.is_empty() {
+        layer.commands.push(stages);
+    }
+    layer.closed = nesting.stack.is_empty() && !nesting.unterminated;
+    layer
+}
+
+/// Whether every quote and substitution in `text` ends within it.
+pub(crate) fn shell_quotes_close(text: &str) -> bool {
+    let code: Vec<char> = text.chars().collect();
+    let mut nesting = ShellNesting::default();
+    let mut index = 0;
+    while index < code.len() {
+        index = nesting.advance(&code, index, false);
+    }
+    nesting.stack.is_empty() && !nesting.unterminated
+}
+
+/// Where each `(…)` or `{ …; }` outside quotes and substitutions ends, by
+/// where it starts.
+fn command_groups(code: &[char]) -> HashMap<usize, usize> {
+    let mut groups = HashMap::new();
+    let mut open: Vec<(char, usize)> = Vec::new();
+    let mut nesting = ShellNesting::default();
+    let mut index = 0;
+    while let Some(&character) = code.get(index) {
+        if nesting.stack.is_empty() {
+            let previous = index.checked_sub(1).map(|previous| code[previous]);
+            let word_starts = previous.is_none_or(|previous| {
+                previous.is_whitespace() || matches!(previous, ';' | '&' | '|' | '(' | ')')
+            });
+            let closes = match character {
+                '(' => {
+                    open.push(('(', index));
+                    None
+                }
+                '{' if word_starts
+                    && code
+                        .get(index + 1)
+                        .is_some_and(|character| character.is_whitespace()) =>
+                {
+                    open.push(('{', index));
+                    None
+                }
+                ')' => Some('('),
+                '}' if word_starts => Some('{'),
+                _ => None,
+            };
+            if let Some(opening) = closes
+                && let Some(position) = open.iter().rposition(|(kind, _)| *kind == opening)
+            {
+                groups.insert(open[position].1, index);
+                open.truncate(position);
+            }
+        }
+        index = nesting.advance(code, index, false);
+    }
+    groups
+}
+
+/// How deep groups, substitutions and quoted scripts are followed.
+const MAX_SCRIPT_DEPTH: usize = 12;
+
+/// Every pipeline stage of a line, including those in its groups and
+/// substitutions and, with `quoted`, the text of its quoted strings.
+pub(crate) fn nested_stage_words(line: &str, quoted: bool) -> Vec<Vec<String>> {
+    let mut words = Vec::new();
+    let mut scripts = vec![(line.to_string(), 0)];
+    while let Some((script, depth)) = scripts.pop() {
+        let layer = script_layer(&script);
+        words.extend(
+            layer
+                .commands
+                .iter()
+                .flatten()
+                .map(|stage| shell_words(stage)),
+        );
+        if !layer.closed {
+            words.extend(
+                parse_shell_line(&script)
+                    .into_iter()
+                    .flat_map(|command| command.stages)
+                    .map(|stage| stage.words),
+            );
+        }
+        if depth == MAX_SCRIPT_DEPTH {
+            continue;
+        }
+        scripts.extend(layer.scripts.into_iter().map(|script| (script, depth + 1)));
+        for string in layer.strings {
+            if quoted && string.contains(char::is_whitespace) {
+                scripts.push((string, depth + 1));
+            } else {
+                scripts.extend(
+                    command_substitutions(&string, false)
+                        .into_iter()
+                        .map(|script| (script, depth + 1)),
+                );
+            }
+        }
+    }
+    words
+}
+
+/// The command a stage runs, after shell keywords, `timeout` and the other
+/// wrappers.
+pub(crate) fn executed_word_index(words: &[String]) -> Option<usize> {
+    let mut index = 0;
+    loop {
+        index += wrapped_command_word_index(&words[index..])?;
+        match words[index].rsplit(['/', '\\']).next()? {
+            "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "{" | "(" => {
+                index += 1;
+            }
+            "timeout" | "gtimeout" => {
+                index += 1;
+                while let Some(option) = words.get(index).filter(|word| word.starts_with('-')) {
+                    index += match option.as_str() {
+                        "-k" | "--kill-after" | "-s" | "--signal" => 2,
+                        _ => 1,
+                    };
+                }
+                index += 1;
+            }
+            _ => return Some(index),
+        }
+        if index >= words.len() {
+            return None;
+        }
+    }
 }
 
 /// Where the comment that starts at `index`, if any, ends.
@@ -743,11 +1106,46 @@ fn push_shell_word(words: &mut Vec<String>, current: &mut String) {
     }
 }
 
+/// The URLs in shell code, by where they start. An unquoted one ends with its
+/// command, while a quoted one may hold the same characters itself.
+pub(crate) fn shell_urls(line: &str) -> Vec<(usize, &str)> {
+    const SEPARATORS: [char; 3] = [';', '|', '&'];
+    let mut urls: Vec<(usize, &str)> = URL_RE
+        .find_iter(line)
+        .map(|found| (found.start(), found.as_str()))
+        .collect();
+    if !urls.iter().any(|(_, url)| url.contains(SEPARATORS)) {
+        return urls;
+    }
+    let code: Vec<char> = line.chars().collect();
+    let mut nesting = ShellNesting::default();
+    let mut pending = urls.iter_mut().peekable();
+    let (mut index, mut offset) = (0, 0);
+    while index < code.len() {
+        // A URL inside a single-quoted string is passed over with it.
+        while pending.next_if(|(start, _)| *start < offset).is_some() {}
+        if let Some((_, url)) = pending.next_if(|(start, _)| *start == offset)
+            && nesting.in_code()
+            && !line[..offset].ends_with(['\'', '"'])
+            && let Some(end) = url.find(SEPARATORS)
+        {
+            *url = &url[..end];
+        }
+        let next = nesting.advance(&code, index, false);
+        offset += code[index..next]
+            .iter()
+            .map(|character| character.len_utf8())
+            .sum::<usize>();
+        index = next;
+    }
+    urls
+}
+
 /// Whether raw URL components are complete, literal shell argument text.
 pub(crate) fn shell_urls_are_literal(line: &str) -> bool {
-    URL_RE.find_iter(line).all(|found| {
-        let prefix = &line[..found.start()];
-        let suffix = &line[found.end()..];
+    shell_urls(line).into_iter().all(|(start, token)| {
+        let prefix = &line[..start];
+        let suffix = &line[start + token.len()..];
         let quote = prefix
             .chars()
             .next_back()
@@ -762,7 +1160,6 @@ pub(crate) fn shell_urls_are_literal(line: &str) -> bool {
         if !begins_word || before.ends_with("\\ ") || before.ends_with("\\\t") {
             return false;
         }
-        let token = found.as_str();
         if quote != Some('\'') && token.contains(['$', '`', '\\']) {
             return false;
         }
@@ -914,52 +1311,497 @@ pub(crate) fn schemeless_fetch_urls(line: &str) -> Vec<String> {
         .collect()
 }
 
+static PIPED_FETCH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:curl|wget|iwr|irm|Invoke-WebRequest|Invoke-RestMethod|DownloadString|DownloadData)\b",
+    )
+    .unwrap()
+});
+
+/// Whether text names a fetch, as written or once the shell takes out what
+/// quotes its name: `cu\rl`, `cur'l'`.
+fn names_piped_fetch(text: &str) -> bool {
+    const QUOTING: [char; 3] = ['\\', '\'', '"'];
+    PIPED_FETCH_RE.is_match(text)
+        || text.contains(QUOTING) && PIPED_FETCH_RE.is_match(&text.replace(QUOTING, ""))
+}
+
+/// An interpreter at the start of a stage, whatever else the stage holds.
+static STAGE_INTERPRETER_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:(?:sudo|env|command|xargs)\s+)*(?:\S*/)?(?:bash|sh|zsh|dash|ash|ksh|fish|python3?|node(?:js)?|ruby|perl|pwsh|powershell)\b",
+    )
+    .unwrap()
+});
+
+/// Whether an interpreter runs what a fetch earlier in its pipeline prints.
 pub(crate) fn fetch_piped_to_interpreter(line: &str) -> bool {
-    parse_shell_line(line).into_iter().any(|command| {
-        let mut fetched = false;
-        for stage in command.stages {
-            let Some(index) = wrapped_command_word_index(&stage.words) else {
-                continue;
-            };
-            // PowerShell groups a fetch to read a member: `(iwr …).Content | iex`.
-            let executable = stage.words[index]
-                .trim_start_matches('(')
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if fetched
-                && matches!(
-                    executable.as_str(),
-                    "bash"
-                        | "sh"
-                        | "zsh"
-                        | "dash"
-                        | "ash"
-                        | "ksh"
-                        | "fish"
-                        | "python"
-                        | "python3"
-                        | "node"
-                        | "nodejs"
-                        | "ruby"
-                        | "perl"
-                        | "pwsh"
-                        | "powershell"
-                        | "iex"
-                        | "invoke-expression"
-                )
+    let mut scripts = vec![(line.to_string(), 0)];
+    while let Some((script, depth)) = scripts.pop() {
+        if !script.contains('|') || !names_piped_fetch(&script) {
+            continue;
+        }
+        let layer = script_layer(&script);
+        if !layer.closed || depth == MAX_SCRIPT_DEPTH {
+            // Misread text may hide where a pipeline ends.
+            if crate::audit_patterns::SH_PIPE_SHELL.is_match(&script)
+                || parse_shell_line(&script)
+                    .iter()
+                    .any(|command| pipeline_runs_fetch(&command.stages))
             {
                 return true;
             }
-            fetched |= fetch_program(&executable).is_some()
-                || matches!(
-                    executable.as_str(),
-                    "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod"
-                );
+            continue;
         }
-        false
-    })
+        let mut held = FetchedData::default();
+        let mut fetched = false;
+        // `… | while read line; do` passes the fetch to every command in the loop.
+        let mut feeds_compound = false;
+        for stages in &layer.commands {
+            let first = stages[0].split_whitespace().next().unwrap_or_default();
+            let ends_compound = matches!(first, "done" | "fi" | "esac");
+            let mut carries_fetch = feeds_compound || ends_compound && fetched;
+            feeds_compound &= !ends_compound;
+            for (index, stage) in stages.iter().enumerate() {
+                if carries_fetch && index > 0 {
+                    if stage_runs_standard_input(stage, 0) {
+                        return true;
+                    }
+                    feeds_compound |= matches!(
+                        stage.split_whitespace().next(),
+                        Some("while" | "until" | "for" | "if" | "case")
+                    );
+                }
+                carries_fetch |= names_piped_fetch(stage) || held.is_read_by(stage);
+            }
+            fetched |= stages.iter().any(|stage| names_piped_fetch(stage));
+            held.record(stages);
+        }
+        scripts.extend(
+            layer
+                .scripts
+                .into_iter()
+                .chain(layer.strings)
+                .map(|script| (script, depth + 1)),
+        );
+    }
+    false
+}
+
+fn pipeline_runs_fetch(stages: &[ShellStage]) -> bool {
+    let mut fetched = false;
+    for stage in stages {
+        if fetched && stage_runs_standard_input(&stage.text, 0) {
+            return true;
+        }
+        fetched |= names_piped_fetch(&stage.text);
+    }
+    false
+}
+
+/// Where the fetches earlier on a line left what they returned.
+#[derive(Default)]
+struct FetchedData {
+    /// By base name: a later command may reach one from another directory.
+    files: HashSet<String>,
+    variables: HashSet<String>,
+    /// It may be anywhere: in an unpacked archive, or a file named at run time.
+    unknown: bool,
+}
+
+impl FetchedData {
+    fn is_read_by(&self, stage: &str) -> bool {
+        if self.unknown {
+            return true;
+        }
+        if self.files.is_empty() && self.variables.is_empty() {
+            return false;
+        }
+        let reads_variable = stage.match_indices('$').any(|(index, _)| {
+            let name = stage[index + 1..].trim_start_matches(['{', '!', '#']);
+            self.variables.contains(leading_name(name))
+        });
+        reads_variable
+            || !self.files.is_empty()
+                && shell_words(stage).iter().any(|word| {
+                    word.contains(['*', '?', '['])
+                        || url_basename(word).is_some_and(|name| self.files.contains(&name))
+                })
+    }
+
+    fn keep(&mut self, file: &str) {
+        match url_basename(file) {
+            Some(name) => {
+                self.files.insert(name);
+            }
+            None => self.unknown = true,
+        }
+    }
+
+    fn record(&mut self, stages: &[String]) {
+        let mut carries = false;
+        for (index, text) in stages.iter().enumerate() {
+            let fetches = names_piped_fetch(text);
+            let reads = self.is_read_by(text);
+            if !fetches && !reads && !carries {
+                continue;
+            }
+            carries = true;
+            let words = shell_words(text);
+            let mut assigned = false;
+            for word in words.iter().filter(|word| shell_assignment(word)) {
+                if let Some((name, value)) = word.split_once('=')
+                    && (names_piped_fetch(value) || self.is_read_by(value))
+                {
+                    self.variables.insert(leading_name(name).to_string());
+                    // The substitution may also write a file of its own.
+                    self.unknown |= value.contains(['>', '|']) && !value.contains("| jq")
+                        || value.contains(" -o")
+                        || value.contains(" -O")
+                        || value.contains("--output")
+                        || value.contains("wget");
+                    assigned = true;
+                }
+            }
+            for pair in words.windows(2) {
+                if matches!(pair[0].as_str(), ">" | ">>") {
+                    match literal_fetch_target(&pair[1]) {
+                        Some(file) => self.keep(&file),
+                        None => self.unknown |= !pair[1].starts_with('&'),
+                    }
+                }
+            }
+            if words.iter().any(|word| fetch_program(word).is_some()) {
+                let stage = ShellStage {
+                    text: text.clone(),
+                    words,
+                };
+                for target in fetch_output_targets_for_stage(&stage, false, false) {
+                    if target == UNKNOWN_FETCH_OUTPUT {
+                        self.unknown = true;
+                    } else {
+                        self.keep(&target);
+                    }
+                }
+                continue;
+            }
+            let program = executed_word_index(&words)
+                .and_then(|index| words[index].rsplit(['/', '\\']).next());
+            // These only print what they are given.
+            let prints = matches!(
+                program,
+                Some(
+                    "cat"
+                        | "echo"
+                        | "printf"
+                        | "test"
+                        | "["
+                        | "[["
+                        | "ls"
+                        | "grep"
+                        | "head"
+                        | "tail"
+                        | "cut"
+                        | "tr"
+                        | "sort"
+                        | "uniq"
+                        | "wc"
+                        | "jq"
+                        | "chmod"
+                        | "sha256sum"
+                        | "sha512sum"
+                        | "shasum"
+                )
+            );
+            self.unknown |= !prints && !assigned || index > 0 && program == Some("tee");
+        }
+    }
+}
+
+/// The variable name `text` starts with.
+fn leading_name(text: &str) -> &str {
+    let end = text
+        .find(|character: char| character != '_' && !character.is_ascii_alphanumeric())
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+/// Whether a stage's interpreter takes its program from the pipe.
+fn stage_runs_standard_input(stage: &str, depth: usize) -> bool {
+    let stage = stage.trim();
+    if let Some(group) = stage
+        .strip_prefix('(')
+        .or_else(|| stage.strip_prefix('{'))
+        .filter(|_| depth < MAX_SCRIPT_DEPTH)
+    {
+        let group = group.trim_end_matches([')', '}', ';', ' ']);
+        return script_layer(group)
+            .commands
+            .iter()
+            .flatten()
+            .any(|stage| stage_runs_standard_input(stage, depth + 1));
+    }
+    let words = shell_words(stage);
+    if let Some(index) = executed_word_index(&words) {
+        // PowerShell groups a fetch to read a member: `(iwr …).Content | iex`.
+        let program = words[index]
+            .trim_start_matches('(')
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let program = program.strip_suffix(".exe").unwrap_or(&program);
+        if let Some(runs) = interpreter_runs_standard_input(program, stage, &words, index) {
+            return runs;
+        }
+    }
+    STAGE_INTERPRETER_RE.is_match(stage)
+}
+
+/// Whether `program` runs its standard input, or `None` when it is no known
+/// interpreter.
+fn interpreter_runs_standard_input(
+    program: &str,
+    stage: &str,
+    words: &[String],
+    index: usize,
+) -> Option<bool> {
+    let arguments = &words[index + 1..];
+    let python = program.strip_prefix("python").is_some_and(|version| {
+        version
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.')
+    });
+    let inert = match program {
+        "bash" | "sh" | "zsh" | "dash" | "ash" | "ksh" | "fish" | "perl" | "pwsh"
+        | "powershell" | "iex" | "invoke-expression" => false,
+        // Python 2 evaluates what `input()` reads.
+        _ if python => {
+            inline_program_only_reads(&PYTHON_INLINE, stage, words, index)
+                && (program.starts_with("python3")
+                    || !arguments.iter().any(|word| word.contains("input(")))
+        }
+        "node" | "nodejs" => inline_program_only_reads(&NODE_INLINE, stage, words, index),
+        "ruby" => inline_program_only_reads(&RUBY_INLINE, stage, words, index),
+        "php" => {
+            // PHP runs its input only when nothing else names a program.
+            let operand = arguments.iter().find(|word| !word.starts_with('-'));
+            inline_program_only_reads(&PHP_INLINE, stage, words, index)
+                || operand.is_some()
+                    && !arguments.iter().any(|word| {
+                        matches!(word.as_str(), "-r" | "--run" | "--" | "-d" | "-c" | "-")
+                    })
+        }
+        "bun" | "deno" => !arguments.iter().any(|word| word == "-"),
+        _ => return None,
+    };
+    Some(!inert)
+}
+
+/// How an interpreter takes a program as an argument, and what such a program
+/// may do before its input counts as run.
+struct InlineProgram {
+    /// Options that hold code, alone or at the end of a short cluster.
+    code: &'static [&'static str],
+    /// Options without a value that leave standard input to the program.
+    harmless: &'static str,
+    /// Environment variables that load or run more code.
+    environment: &'static str,
+    /// Modules run by name that treat their input as data.
+    data_modules: &'static [&'static str],
+    imports: &'static LazyLock<Regex>,
+    /// Modules that cannot run their input on their own.
+    libraries: &'static [&'static str],
+    /// Names that can run code or start a program.
+    executes: &'static LazyLock<Regex>,
+}
+
+static PYTHON_IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bfrom\s+([\w.]+)\s+import\b|\bimport\s+([\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*)").unwrap()
+});
+static PYTHON_EXECUTES_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"__|\b(?:exec\w*|eval|compile|getattr|globals|locals|vars|modules|system|popen\w*|spawn\w*|posix_spawn\w*|startfile|breakpoint)\b").unwrap()
+});
+static PYTHON_INLINE: InlineProgram = InlineProgram {
+    code: &["c"],
+    harmless: "uEsSIBO",
+    environment: "PYTHON",
+    data_modules: &["json.tool", "json", "base64"],
+    imports: &PYTHON_IMPORT_RE,
+    libraries: &[
+        "json",
+        "sys",
+        "os",
+        "os.path",
+        "re",
+        "math",
+        "time",
+        "datetime",
+        "base64",
+        "csv",
+        "html",
+        "string",
+        "textwrap",
+        "collections",
+        "itertools",
+        "operator",
+        "hashlib",
+        "pathlib",
+        "urllib.parse",
+        "io",
+        "tomllib",
+        "xml.etree.ElementTree",
+        "zoneinfo",
+    ],
+    executes: &PYTHON_EXECUTES_RE,
+};
+static NODE_IMPORT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\brequire\s*\(\s*(?:["'`]([\w:./@-]*)["'`]\s*\))?"#).unwrap());
+static NODE_EXECUTES_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:eval|Function|constructor|vm|child_process|exec\w*|spawn\w*|fork|import|binding|mainModule|globalThis|global|Module|_\w+|runIn\w*|createRequire|WebAssembly|Worker|module|Reflect|setTimeout|setInterval|setImmediate|dlopen|getBuiltinModule)\b|\bprocess\s*\[|\bthis\b").unwrap()
+});
+static NODE_INLINE: InlineProgram = InlineProgram {
+    code: &["e", "p", "eval", "print"],
+    harmless: "",
+    environment: "NODE_",
+    data_modules: &[],
+    imports: &NODE_IMPORT_RE,
+    libraries: &[
+        "fs",
+        "node:fs",
+        "path",
+        "node:path",
+        "os",
+        "node:os",
+        "util",
+        "node:util",
+    ],
+    executes: &NODE_EXECUTES_RE,
+};
+static RUBY_IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\b(?:require|load|require_relative|autoload)\b\s*\(?\s*(?:["']([\w/-]*)["'])?"#)
+        .unwrap()
+});
+static RUBY_EXECUTES_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"`|%x|\b(?:\w*eval|\w*_exec|exec|system|spawn|fork|syscall|send|public_send|__send__|const_get|method|open|popen\w*|Open3|IO|Kernel|Process|binding|PTY|Marshal|instance_method|define_method|to_proc|load_file)\b").unwrap()
+});
+static RUBY_INLINE: InlineProgram = InlineProgram {
+    code: &["e"],
+    harmless: "nplaw",
+    environment: "RUBY",
+    data_modules: &[],
+    imports: &RUBY_IMPORT_RE,
+    libraries: &[
+        "json", "date", "time", "set", "uri", "digest", "base64", "csv",
+    ],
+    executes: &RUBY_EXECUTES_RE,
+};
+static PHP_IMPORT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:include|require)(?:_once)?\b()").unwrap());
+static PHP_EXECUTES_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)`|\b(?:eval|assert|system|exec|shell_exec|passthru|proc_open|popen|pcntl_\w+|create_function|call_user_func\w*|array_map|usort|preg_replace_callback|unserialize|dl)\b|\$\w+\s*\(").unwrap()
+});
+static PHP_INLINE: InlineProgram = InlineProgram {
+    code: &["r", "run"],
+    harmless: "n",
+    environment: "PHP",
+    data_modules: &[],
+    imports: &PHP_IMPORT_RE,
+    libraries: &[],
+    executes: &PHP_EXECUTES_RE,
+};
+
+/// Whether the interpreter at `index` is given its whole program as a literal
+/// argument, and that program cannot run what it reads.
+fn inline_program_only_reads(
+    language: &InlineProgram,
+    stage: &str,
+    words: &[String],
+    index: usize,
+) -> bool {
+    if words[..index]
+        .iter()
+        .any(|word| word.starts_with(language.environment))
+    {
+        return false;
+    }
+    let mut arguments = words[index + 1..].iter();
+    let mut programs = 0;
+    while let Some(argument) = arguments.next() {
+        let Some(option) = argument.strip_prefix('-').filter(|name| !name.is_empty()) else {
+            // What follows the program is its own arguments.
+            return programs > 0;
+        };
+        if option == "m" {
+            return programs == 0
+                && arguments
+                    .next()
+                    .is_some_and(|module| language.data_modules.contains(&module.as_str()));
+        }
+        // `ruby -rjson` loads a library.
+        if std::ptr::eq(language, &RUBY_INLINE)
+            && let Some(library) = option.strip_prefix('r')
+        {
+            if !language.libraries.contains(&library) {
+                return false;
+            }
+            continue;
+        }
+        let long = option.strip_prefix('-');
+        let (cluster, code) = match long {
+            Some(name) => ("", language.code.contains(&name) && name.len() > 1),
+            None => match option.char_indices().next_back() {
+                Some((last, _)) if language.code.contains(&&option[last..]) => {
+                    (&option[..last], true)
+                }
+                _ => (option, false),
+            },
+        };
+        let harmless = cluster.chars().all(|flag| {
+            language.harmless.contains(flag)
+                || language.code.contains(&"p") && matches!(flag, 'p' | 'e')
+        });
+        if long.is_some() && !code || !harmless {
+            return false;
+        }
+        if code {
+            programs += 1;
+            if !arguments
+                .next()
+                .is_some_and(|program| program_only_reads(language, stage, program))
+            {
+                return false;
+            }
+        }
+    }
+    programs > 0
+}
+
+/// Text that can spell or reach a name the tables cannot match: character
+/// escapes, joined literals, and calls of a computed value.
+static DISGUISED_NAME_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\\[xuUN0-7]|["'`]\s*[+.]\s*["'`]|[)\]"']\s*\(|\b(?:attrgetter|methodcaller)\b"#)
+        .unwrap()
+});
+
+fn program_only_reads(language: &InlineProgram, stage: &str, program: &str) -> bool {
+    // Outside single quotes the shell may substitute text into the program.
+    (!program.contains(['$', '`']) || stage.contains(&format!("'{program}'")))
+        && !language.executes.is_match(program)
+        && !DISGUISED_NAME_RE.is_match(program)
+        && language.imports.captures_iter(program).all(|import| {
+            let modules = import
+                .iter()
+                .skip(1)
+                .flatten()
+                .map(|module| module.as_str())
+                .next()
+                .unwrap_or_default();
+            modules.split(',').all(|module| {
+                let module = module.split_whitespace().next().unwrap_or_default();
+                language.libraries.contains(&module)
+            })
+        })
 }
 
 fn stage_invokes_jq(stage: &ShellStage) -> bool {
@@ -1025,6 +1867,22 @@ pub(crate) fn fetch_output_targets_with_config(
         }
     }
     targets
+}
+
+/// Where fetches whose URL is not written in their own command write to.
+pub(crate) fn non_literal_fetch_targets(line: &str) -> Vec<String> {
+    if !line.contains('$') {
+        return Vec::new();
+    }
+    let elsewhere = URL_RE.is_match(line);
+    parse_shell_line(line)
+        .into_iter()
+        .flat_map(|command| command.stages)
+        .filter(|stage| {
+            !URL_RE.is_match(&stage.text) && (!elsewhere || shell_word_is_dynamic(&stage.text))
+        })
+        .flat_map(|stage| fetch_output_targets_for_stage(&stage, false, false))
+        .collect()
 }
 
 pub(crate) fn mutates_wget_config(line: &str) -> bool {
@@ -1650,21 +2508,28 @@ pub(crate) fn wrapped_command_word_index(words: &[String]) -> Option<usize> {
 
 pub(crate) fn docker_unpinned_images(line: &str) -> Vec<String> {
     let mut images = Vec::new();
-    for command in parse_shell_line(line) {
-        for stage in command.stages {
-            let Some(image) = docker_pull_or_run_image(&stage.words) else {
-                continue;
-            };
-            if docker_image_is_unpinned(&image) && !images.contains(&image) {
-                images.push(image);
-            }
+    if !line.contains("docker") {
+        return images;
+    }
+    for words in nested_stage_words(line, false) {
+        let Some(image) = docker_pull_or_run_image(&words) else {
+            continue;
+        };
+        if docker_image_is_unpinned(&image) && !images.contains(&image) {
+            images.push(image);
         }
     }
     images
 }
 
 fn docker_pull_or_run_image(words: &[String]) -> Option<String> {
-    let docker = docker_command_index(words)?;
+    let docker = executed_word_index(words)?;
+    if !matches!(
+        words[docker].rsplit(['/', '\\']).next(),
+        Some("docker" | "docker.exe")
+    ) {
+        return None;
+    }
     let mut i = docker + 1;
     let subcommand = words.get(i)?.as_str();
     let subcommand = match subcommand {
@@ -1676,98 +2541,140 @@ fn docker_pull_or_run_image(words: &[String]) -> Option<String> {
     };
     i += 1;
     match subcommand {
-        "pull" => docker_image_after_options(&words[i..], &["--platform"]),
+        "pull" => docker_image_after_options(&words[i..], &["--platform"], ""),
         "run" => docker_image_after_options(
             &words[i..],
-            &[
-                "--add-host",
-                "--cidfile",
-                "--cpus",
-                "--entrypoint",
-                "--env",
-                "--env-file",
-                "--hostname",
-                "--label",
-                "--memory",
-                "--mount",
-                "--name",
-                "--network",
-                "--platform",
-                "--publish",
-                "--pull",
-                "--user",
-                "--volume",
-                "--workdir",
-            ],
+            DOCKER_RUN_VALUE_OPTIONS,
+            DOCKER_RUN_SHORT_VALUE_OPTIONS,
         ),
         _ => None,
     }
 }
 
-fn docker_command_index(words: &[String]) -> Option<usize> {
-    let mut idx = command_word_index(words)?;
-    loop {
-        match words.get(idx)?.as_str() {
-            "sudo" | "command" => idx += 1,
-            "env" => {
-                idx += 1;
-                while words.get(idx).is_some_and(|word| word.contains('=')) {
-                    idx += 1;
-                }
-            }
-            "docker" => return Some(idx),
-            _ => return None,
-        }
-    }
-}
+/// `docker run` options that take a value. An option missing here is read as
+/// a switch, so the word after it is still checked as an image.
+const DOCKER_RUN_VALUE_OPTIONS: &[&str] = &[
+    "--add-host",
+    "--annotation",
+    "--attach",
+    "--blkio-weight",
+    "--blkio-weight-device",
+    "--cap-add",
+    "--cap-drop",
+    "--cgroup-parent",
+    "--cgroupns",
+    "--cidfile",
+    "--cpu-count",
+    "--cpu-percent",
+    "--cpu-period",
+    "--cpu-quota",
+    "--cpu-rt-period",
+    "--cpu-rt-runtime",
+    "--cpu-shares",
+    "--cpus",
+    "--cpuset-cpus",
+    "--cpuset-mems",
+    "--detach-keys",
+    "--device",
+    "--device-cgroup-rule",
+    "--device-read-bps",
+    "--device-read-iops",
+    "--device-write-bps",
+    "--device-write-iops",
+    "--dns",
+    "--dns-opt",
+    "--dns-option",
+    "--dns-search",
+    "--domainname",
+    "--entrypoint",
+    "--env",
+    "--env-file",
+    "--expose",
+    "--gpus",
+    "--group-add",
+    "--health-cmd",
+    "--health-interval",
+    "--health-retries",
+    "--health-start-interval",
+    "--health-start-period",
+    "--health-timeout",
+    "--hostname",
+    "--io-maxbandwidth",
+    "--io-maxiops",
+    "--ip",
+    "--ip6",
+    "--ipc",
+    "--isolation",
+    "--kernel-memory",
+    "--label",
+    "--label-file",
+    "--link",
+    "--link-local-ip",
+    "--log-driver",
+    "--log-opt",
+    "--mac-address",
+    "--memory",
+    "--memory-reservation",
+    "--memory-swap",
+    "--memory-swappiness",
+    "--mount",
+    "--name",
+    "--net",
+    "--net-alias",
+    "--network",
+    "--network-alias",
+    "--oom-score-adj",
+    "--pid",
+    "--pids-limit",
+    "--platform",
+    "--publish",
+    "--pull",
+    "--restart",
+    "--runtime",
+    "--security-opt",
+    "--shm-size",
+    "--stop-signal",
+    "--stop-timeout",
+    "--storage-opt",
+    "--sysctl",
+    "--tmpfs",
+    "--ulimit",
+    "--user",
+    "--userns",
+    "--uts",
+    "--volume",
+    "--volume-driver",
+    "--volumes-from",
+    "--workdir",
+];
+const DOCKER_RUN_SHORT_VALUE_OPTIONS: &str = "acehlmpuvw";
 
-fn docker_image_after_options(args: &[String], value_flags: &[&str]) -> Option<String> {
+fn docker_image_after_options(
+    args: &[String],
+    value_options: &[&str],
+    short_value_options: &str,
+) -> Option<String> {
     let mut i = 0;
     while i < args.len() {
         let word = args[i].as_str();
         if word == "--" {
             return args.get(i + 1).cloned();
         }
-        if !word.starts_with('-') {
+        let Some(short) = word.strip_prefix('-') else {
             return Some(word.to_string());
-        }
-        if docker_option_consumes_value(word, value_flags) {
-            i += if docker_option_has_attached_value(word) {
-                1
-            } else {
-                2
-            };
+        };
+        let takes_next_word = if short.starts_with('-') {
+            value_options.contains(&word)
         } else {
-            i += 1;
-        }
+            // In a cluster such as `-dp 80:80`, the first option with a value
+            // takes what is left of the word, or the next one.
+            short
+                .find(|flag| short_value_options.contains(flag))
+                .is_some_and(|flag| flag + 1 == short.len())
+        };
+        i += 1 + usize::from(takes_next_word);
     }
     None
-}
-
-fn docker_option_consumes_value(word: &str, value_flags: &[&str]) -> bool {
-    if let Some((flag, _)) = word.split_once('=') {
-        return value_flags.contains(&flag);
-    }
-    if value_flags.contains(&word) {
-        return true;
-    }
-    let Some(short) = word.strip_prefix('-') else {
-        return false;
-    };
-    if short.starts_with('-') {
-        return false;
-    }
-    matches!(
-        short.chars().next(),
-        Some('e' | 'h' | 'l' | 'm' | 'p' | 'u' | 'v' | 'w')
-    )
-}
-
-fn docker_option_has_attached_value(word: &str) -> bool {
-    if word.starts_with("--") {
-        return word.contains('=');
-    }
-    word.len() > 2
 }
 
 fn docker_image_is_unpinned(image: &str) -> bool {
@@ -2257,13 +3164,18 @@ pub(crate) fn checksum_verifies_target_with_material_policy_at(
             if !downloaded_verification_material
                 && (checksum_stage_verifies_named_target(stage, target, working_directory)
                     || checksum_stage_reads_manifest_stdin(stage)
-                        && command.stages[..checksum_stage].iter().any(|stage| {
-                            stage_supplies_inline_checksum_manifest(
-                                stage,
-                                target,
-                                working_directory,
-                            )
-                        }))
+                        && match checksum_here_string(stage) {
+                            Some(record) => {
+                                inline_manifest_record_matches(record, target, working_directory)
+                            }
+                            None => command.stages[..checksum_stage].iter().any(|stage| {
+                                stage_supplies_inline_checksum_manifest(
+                                    stage,
+                                    target,
+                                    working_directory,
+                                )
+                            }),
+                        })
             {
                 return true;
             }
@@ -2426,13 +3338,14 @@ fn stage_is_gpg_import(stage: &ShellStage) -> bool {
 }
 
 fn stage_has_dynamic_verification_input(stage: &ShellStage) -> bool {
+    let here_string = checksum_here_string(stage).is_some();
     stage_is_negated(stage)
         || stage.text.contains("<(")
         || stage.text.contains(">(")
         || wrapped_command_word_index(&stage.words).is_some_and(|command_index| {
             stage.words[command_index + 1..].iter().any(|word| {
                 shell_word_is_dynamic(word)
-                    || shell_word_is_input_redirection(word)
+                    || shell_word_is_input_redirection(word) && !(here_string && word == "<<<")
                     || URL_RE.is_match(word)
             })
         })
@@ -2566,8 +3479,50 @@ fn checksum_stage_reads_named_manifest(stage: &ShellStage) -> bool {
             .any(|word| matches!(word.as_str(), "-c" | "--check"))
 }
 
+/// Whether the checksum list comes from the pipe or a here-string: a check
+/// reads standard input when it names no file, or names `-`.
 fn checksum_stage_reads_manifest_stdin(stage: &ShellStage) -> bool {
-    stage.words.iter().any(|word| word == "-")
+    if stage.words.iter().any(|word| word == "-") {
+        return true;
+    }
+    if !checksum_stage_reads_named_manifest(stage) {
+        return false;
+    }
+    let Some(command_index) = wrapped_command_word_index(&stage.words) else {
+        return false;
+    };
+    let mut arguments = stage.words[command_index + 1..].iter();
+    while let Some(argument) = arguments.next() {
+        if matches!(argument.as_str(), "-a" | "--algorithm" | "<<<") {
+            arguments.next();
+        } else if matches!(argument.as_str(), "1" | "2")
+            && matches!(
+                arguments.as_slice().first().map(String::as_str),
+                Some(">" | ">>")
+            )
+        {
+            // A redirected descriptor is no file to check.
+            arguments.nth(1);
+        } else if !argument.starts_with('-') {
+            return false;
+        }
+    }
+    true
+}
+
+/// The literal text a checksum command reads from its only here-string.
+fn checksum_here_string(stage: &ShellStage) -> Option<&str> {
+    let mut here_strings = stage
+        .words
+        .iter()
+        .enumerate()
+        .filter(|(_, word)| *word == "<<<");
+    let (index, _) = here_strings.next()?;
+    let text = stage.words.get(index + 1)?;
+    (here_strings.next().is_none()
+        && checksum_stage_reads_named_manifest(stage)
+        && !shell_word_is_dynamic(text))
+    .then_some(text)
 }
 
 fn stage_supplies_inline_checksum_manifest(
@@ -3212,6 +4167,37 @@ mod tests {
     }
 
     #[test]
+    fn unquoted_urls_end_with_their_command() {
+        let url = "https://example.com/é.json";
+        for separator in ["; ls", ";ls", "&& ls", "||ls", "|jq .", "&", "&>log"] {
+            for (before, after) in [
+                ("curl ", ""),
+                ("echo 'é;' && curl ", ""),
+                ("x=$(curl ", ")"),
+            ] {
+                let line = format!("{before}{url}{separator}{after}");
+                assert_eq!(shell_urls(&line), [(before.len(), url)], "{line}");
+            }
+        }
+        for url in [
+            "https://example.com/a.json;install.sh",
+            "https://example.com/a.json?x=1&y=2|z",
+        ] {
+            for line in [
+                format!("curl \"{url}\""),
+                format!("curl '{url}'; ls"),
+                format!("curl --url=\"{url}\""),
+                format!("curl \"--url={url}\""),
+                format!("curl '--url={url}'"),
+            ] {
+                let found = shell_urls(&line);
+                assert_eq!(found.len(), 1, "{line}");
+                assert_eq!(found[0].1, url, "{line}");
+            }
+        }
+    }
+
+    #[test]
     fn literal_url_words_require_complete_tokens() {
         for line in [
             "curl https://example.com/data.json",
@@ -3221,6 +4207,7 @@ mod tests {
             r#"DATA="$(curl https://example.com/data.json)""#,
             "curl 'https://example.com/$CHANNEL/data.json?limit=1&offset=0'",
             "curl --url=\"https://example.com/data.json?limit=1&offset=0\"",
+            "curl https://example.com/data.json;printf done",
         ] {
             assert!(shell_urls_are_literal(line), "{line}");
         }
@@ -3231,7 +4218,6 @@ mod tests {
             "curl https://example.com/ https://example.com/'suffix'",
             "curl https://example.com/$CHANNEL/data.json",
             "curl \"https://example.com/${CHANNEL}/data.json\"",
-            "curl https://example.com/data.json;printf done",
             "curl https://example.com/data*.json",
         ] {
             assert!(!shell_urls_are_literal(line), "{line}");

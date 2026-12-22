@@ -97,7 +97,7 @@ re!(
 );
 re!(
     SH_PROC_SUB_FETCH,
-    r"(?i)(?:\b(bash|sh|zsh|dash|ash|ksh|fish|python3?|source)|(?:^|[;&|]\s*)\.)\s+<\(\s*(curl|wget)\b"
+    r"(?i)(?:\b(?:bash|sh|zsh|dash|ash|ksh|fish|python3?|source)(?:\s+-[^\s<|;&]*)*(?:\s+-s\b[^<|;&]*<)?|(?:^|[;&|]\s*)\.)\s+(?:<\s*)?<\(\s*(curl|wget)\b"
 );
 // Requires an execution context — `bash … -c "$( … )"` or `eval "$( … )"`.
 // A bare `script.sh "$(curl …)"` passes fetched bytes as an argument, which
@@ -557,7 +557,7 @@ pub fn has_checksum_verify(line: &str) -> bool {
 static VERSION_SEGMENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"[-_/@]v?\d+(\.\d+)+(?:[-_./\s"]|$)"#).unwrap());
 
-/// Check if a URL contains a version segment in its **path** — not its host or
+/// Check if a URL contains a version segment or a commit in its **path** — not its host or
 /// query string. Scanning the authority or query too would let a
 /// versioned-looking host or inert parameter whitelist an otherwise unpinned
 /// fetch, which is a detection bypass.
@@ -572,7 +572,27 @@ pub fn url_has_version(s: &str) -> bool {
             _ => parts.push(part),
         }
     }
-    VERSION_SEGMENT.is_match(&parts.join("/"))
+    VERSION_SEGMENT.is_match(&parts.join("/")) || path_names_commit(s, &parts)
+}
+
+/// Whether a GitHub URL reads its content from a full commit SHA. The SHA
+/// must stand where the host reads the ref: anywhere else it is only a name.
+fn path_names_commit(url: &str, path: &[&str]) -> bool {
+    let Some(host) = url_host(url).map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let git_ref = match (host.as_str(), path) {
+        ("raw.githubusercontent.com", ["", _, _, git_ref, _, ..]) => git_ref,
+        ("github.com", ["", _, _, "raw", git_ref, _, ..]) => git_ref,
+        ("github.com", ["", _, _, "archive", archive]) => archive
+            .strip_suffix(".tar.gz")
+            .or_else(|| archive.strip_suffix(".zip"))
+            .unwrap_or(archive),
+        ("codeload.github.com", ["", _, _, "tar.gz" | "zip", git_ref]) => git_ref,
+        ("api.github.com", ["", "repos", _, _, "tarball" | "zipball", git_ref]) => git_ref,
+        _ => return false,
+    };
+    is_full_sha(git_ref)
 }
 
 fn http_url_rest(url: &str) -> Option<&str> {
@@ -719,7 +739,7 @@ pub fn gh_release_has_tag(line: &str) -> bool {
 }
 
 /// `v1.2.3`, `1.2.3`, `v2` — a token that starts like a version tag.
-fn looks_like_version_token(tok: &str) -> bool {
+pub(crate) fn looks_like_version_token(tok: &str) -> bool {
     let digits = tok.strip_prefix('v').unwrap_or(tok);
     digits.starts_with(|c: char| c.is_ascii_digit())
 }
@@ -738,8 +758,9 @@ fn ref_looks_versioned(ref_name: &str) -> bool {
 /// `git clone -b main ...` is not.
 /// `git clone ...` (no branch flag) is not.
 pub fn git_clone_has_pinned_ref(line: &str) -> bool {
-    static GIT_CLONE_BRANCH: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"git\s+clone\s+.*(?:--branch|-b)\s+(\S+)").unwrap());
+    static GIT_CLONE_BRANCH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"git\s+clone\s+(?:.*\s)?(?:--branch[\s=]|-b)\s*(\S+)").unwrap()
+    });
     let Some(caps) = GIT_CLONE_BRANCH.captures(line) else {
         return false;
     };

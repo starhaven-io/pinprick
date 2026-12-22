@@ -6,7 +6,11 @@ use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::Ranged;
 use serde::{Deserialize, Serialize};
 
+use crate::audit_fetches::Reading;
+
 pub(crate) const WORKER_ARGUMENT: &str = "--python-location-worker";
+/// Runs the worker for `fetches` instead of `shape`.
+pub(crate) const FETCH_WORKER_ARGUMENT: &str = "--python-fetch-worker";
 const WORKER_STACK_BYTES: usize = 256 << 20;
 const WORKER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -584,16 +588,24 @@ pub(crate) fn shape(code: &str) -> Option<Shape> {
     if cfg!(test) {
         return parse(code);
     }
-    in_worker(code)
+    in_worker(WORKER_ARGUMENT, code)
 }
 
-fn in_worker(code: &str) -> Option<Shape> {
+/// The calls in `code` that fetch at runtime.
+pub(crate) fn fetches(code: &str) -> Reading {
+    if cfg!(test) {
+        return crate::audit_python_fetches::parsed_fetches(code);
+    }
+    in_worker(FETCH_WORKER_ARGUMENT, code).unwrap_or(Reading::Failed)
+}
+
+fn in_worker<T: serde::de::DeserializeOwned>(argument: &str, code: &str) -> Option<T> {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     let mut child = Command::new(std::env::current_exe().ok()?)
-        .arg(WORKER_ARGUMENT)
+        .arg(argument)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -630,7 +642,7 @@ fn in_worker(code: &str) -> Option<Shape> {
     serde_json::from_slice(&output.ok()?.ok()?).ok()
 }
 
-pub(crate) fn run_worker() -> std::process::ExitCode {
+pub(crate) fn run_worker(finds_fetches: bool) -> std::process::ExitCode {
     use std::io::{Read, Write};
     let mut input = Vec::new();
     if std::io::stdin().read_to_end(&mut input).is_err() {
@@ -641,7 +653,13 @@ pub(crate) fn run_worker() -> std::process::ExitCode {
     };
     let analysis = std::thread::Builder::new()
         .stack_size(WORKER_STACK_BYTES)
-        .spawn(move || parse(&code).and_then(|shape| serde_json::to_vec(&shape).ok()));
+        .spawn(move || {
+            if finds_fetches {
+                serde_json::to_vec(&crate::audit_python_fetches::parsed_fetches(&code)).ok()
+            } else {
+                parse(&code).and_then(|shape| serde_json::to_vec(&shape).ok())
+            }
+        });
     let Ok(Ok(Some(answer))) = analysis.map(std::thread::JoinHandle::join) else {
         return std::process::ExitCode::FAILURE;
     };

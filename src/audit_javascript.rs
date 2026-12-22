@@ -25,6 +25,7 @@ use oxc_parser::Parser;
 use oxc_semantic::{AstNodes, NodeId, Scoping, SemanticBuilder, SymbolFlags, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
 
+use crate::audit_fetches::Reading;
 use crate::audit_shell::shell_words;
 use crate::audit_source::{
     ACTION_LOCATION, DYNAMIC_VALUE, JavaScriptLocations, LocatedDirectory, LocatedExecution,
@@ -35,7 +36,7 @@ use crate::audit_source::{
     join_location, merge_location_values, shell_script_executions,
 };
 
-const EXECUTION_CALLS: &[&str] = &[
+pub(crate) const EXECUTION_CALLS: &[&str] = &[
     "execSync",
     "execFileSync",
     "execFile",
@@ -223,6 +224,7 @@ const WORKER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 enum WorkerTask {
     Executions,
     BuiltinUse,
+    Fetches,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -254,6 +256,8 @@ pub(crate) struct BuiltinUse {
 pub(crate) struct ModuleLoads {
     /// Relative specifiers, as written.
     pub(crate) specifiers: Vec<String>,
+    /// Specifiers a package manifest or `node_modules` resolves.
+    pub(crate) packages: Vec<String>,
     pub(crate) chunks: Vec<ChunkFiles>,
     /// Literal code it evaluates, which may load more.
     pub(crate) evaluated: Vec<String>,
@@ -292,6 +296,20 @@ pub(crate) fn builtin_use(path: &str, code: &str) -> BuiltinUse {
         other_loader_replacement: true,
         ..BuiltinUse::default()
     })
+}
+
+/// The calls in `code` that fetch at runtime.
+pub(crate) fn fetches(path: &str, code: &str) -> Reading {
+    if cfg!(test) {
+        return crate::audit_javascript_fetches::parsed_fetches(path, code);
+    }
+    in_worker(&WorkerRequest {
+        task: WorkerTask::Fetches,
+        path: path.to_string(),
+        code: code.to_string(),
+        context: SourceContext::default(),
+    })
+    .unwrap_or(Reading::Failed)
 }
 
 fn parsed_builtin_use(path: &str, code: &str) -> BuiltinUse {
@@ -484,6 +502,9 @@ pub(crate) fn run_worker() -> std::process::ExitCode {
             WorkerTask::BuiltinUse => {
                 serde_json::to_value(parsed_builtin_use(&request.path, &request.code))
             }
+            WorkerTask::Fetches => serde_json::to_value(
+                crate::audit_javascript_fetches::parsed_fetches(&request.path, &request.code),
+            ),
         });
     let Ok(Ok(Ok(answer))) = analysis.map(std::thread::JoinHandle::join) else {
         return ExitCode::FAILURE;
@@ -3888,9 +3909,14 @@ struct Analysis<'s, 'a> {
     /// Interop helpers by the symbol naming them, and whether they copy a
     /// module: see `ModuleCopy`.
     module_copies: RefCell<HashMap<SymbolId, bool>>,
+    execution_aliases: RefCell<ExecutionAliases<'a>>,
     /// Recognizes interop wrappers: see `LoaderGuard::wrapper`.
     guard: LoaderGuard<'s, 'a>,
 }
+
+/// The execution function each variable holds: see
+/// `Analysis::execution_alias`.
+type ExecutionAliases<'a> = HashMap<SymbolId, Option<(Option<&'a Expression<'a>>, &'a str)>>;
 
 fn contains(outer: Span, inner: Span) -> bool {
     outer.start <= inner.start && inner.end <= outer.end
@@ -3922,7 +3948,7 @@ fn through_call<'a>(call: &'a CallExpression<'a>) -> Option<&'a Expression<'a>> 
     }
 }
 
-fn expression_property<'a>(
+pub(crate) fn expression_property<'a>(
     expression: &'a Expression<'a>,
 ) -> Option<(&'a Expression<'a>, &'a str)> {
     match expression {
@@ -3948,6 +3974,13 @@ impl ModuleLoads {
                 if !self.specifiers.iter().any(|known| known == specifier) {
                     self.specifiers.push(specifier.to_string());
                 }
+            }
+            Some(specifier)
+                if !specifier.contains(':')
+                    && !NODE_BUILTINS.contains(&builtin_root(specifier))
+                    && !self.packages.iter().any(|known| known == specifier) =>
+            {
+                self.packages.push(specifier.to_string());
             }
             Some(_) => {}
             None => self.complete = false,
@@ -4030,7 +4063,7 @@ fn only_returned<'a>(body: &'a FunctionBody<'a>) -> Option<&'a Expression<'a>> {
 
 /// The name a key is written as, with or without brackets: a caller that
 /// treats a computed key differently tests for one itself.
-fn key_name<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
+pub(crate) fn key_name<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
     match key {
         PropertyKey::StaticIdentifier(name) => Some(name.name.as_str()),
         PropertyKey::PrivateIdentifier(name) => Some(name.name.as_str()),
@@ -4054,7 +4087,7 @@ fn numeric_name<'a>(number: &NumericLiteral<'a>) -> Option<&'a str> {
 
 /// An expression without parentheses, type assertions, `await` or `(0, f)`
 /// indirection.
-fn inner<'a>(expression: &'a Expression<'a>) -> &'a Expression<'a> {
+pub(crate) fn inner<'a>(expression: &'a Expression<'a>) -> &'a Expression<'a> {
     let mut current = expression.get_inner_expression();
     loop {
         current = match current {
@@ -4173,6 +4206,7 @@ impl<'s, 'a> Analysis<'s, 'a> {
             forwarded: Vec::new(),
             escaped_locations: false,
             module_copies: RefCell::default(),
+            execution_aliases: RefCell::default(),
             guard: LoaderGuard::new(nodes, scoping),
         };
         analysis.index();
@@ -9642,6 +9676,10 @@ impl<'s, 'a> Analysis<'s, 'a> {
             {
                 self.record_copy(&read.arguments, &mut executions);
             }
+            let (receiver, name) = match self.execution_alias(callee) {
+                Some(named) if !constructor => named,
+                _ => (receiver, name),
+            };
             let runs = if constructor {
                 name == "Worker"
             } else {
@@ -9720,6 +9758,50 @@ impl<'s, 'a> Analysis<'s, 'a> {
                     .any(|location| value.contains(location))
             })
         })
+    }
+
+    /// The execution function a variable holds, itself or as `promisify` or
+    /// `bind` wraps it, with the object it belongs to.
+    fn execution_alias(
+        &self,
+        callee: &'a Expression<'a>,
+    ) -> Option<(Option<&'a Expression<'a>>, &'a str)> {
+        let Expression::Identifier(identifier) = inner(callee) else {
+            return None;
+        };
+        let symbol = self.resolved(identifier)?;
+        if let Some(known) = self.execution_aliases.borrow().get(&symbol) {
+            return *known;
+        }
+        let mut current = self.initializer(symbol);
+        let mut alias = None;
+        for _ in 0..MAX_LOCATION_DEPTH {
+            let Some(value) = current.take() else {
+                break;
+            };
+            if let Expression::CallExpression(call) = inner(value) {
+                current = match self.callee_name(&call.callee) {
+                    Some((_, "promisify")) => {
+                        call.arguments.first().and_then(Argument::as_expression)
+                    }
+                    Some((Some(function), "bind")) => Some(function),
+                    _ => None,
+                };
+                continue;
+            }
+            alias = self
+                .callee_name(value)
+                .filter(|(_, name)| EXECUTION_CALLS.contains(name));
+            if alias.is_none()
+                && let Expression::Identifier(identifier) = inner(value)
+            {
+                current = self
+                    .resolved(identifier)
+                    .and_then(|symbol| self.initializer(symbol));
+            }
+        }
+        self.execution_aliases.borrow_mut().insert(symbol, alias);
+        alias
     }
 
     fn copy_callee(&self, callee: &'a Expression<'a>) -> bool {
