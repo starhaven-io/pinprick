@@ -4,7 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use crate::auth;
-use crate::github::GitHubClient;
+use crate::github::{GitHubClient, GitHubError};
 use crate::output::{PinReport, PinResult, PinSkip, sanitize_for_terminal};
 use crate::workflow::{self, RefType};
 
@@ -12,6 +12,32 @@ pub async fn run(repo_root: &Path, json: bool, apply: bool) -> Result<ExitCode> 
     let token = auth::require_token().await?;
     let client = GitHubClient::new(token);
     run_with_client(repo_root, json, apply, &client).await
+}
+
+/// What a version-like ref turned out to name.
+#[derive(Clone)]
+enum Resolution {
+    Tag { sha: String, tag: String },
+    Branch,
+}
+
+/// Some actions publish `v1` as a branch, which only the API can tell apart
+/// from a tag. Such a ref needs the same manual pin as `main`.
+async fn resolve(client: &GitHubClient, action: &workflow::ActionRef) -> Result<Resolution> {
+    let (owner, repo, reference) = (&action.owner, &action.repo, &action.ref_string);
+    match client.resolve_tag(owner, repo, reference).await {
+        Ok(sha) => {
+            let tag = client.find_exact_tag(owner, repo, &sha, reference).await;
+            Ok(Resolution::Tag { sha, tag })
+        }
+        Err(error)
+            if matches!(error.downcast_ref(), Some(GitHubError::TagNotFound { .. }))
+                && client.branch_exists(owner, repo, reference).await? =>
+        {
+            Ok(Resolution::Branch)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The command loop behind [`run`], with the GitHub client injected so tests
@@ -29,7 +55,7 @@ async fn run_with_client(
         applied: false,
     };
 
-    let mut resolve_cache: HashMap<String, (String, String)> = HashMap::new();
+    let mut resolve_cache: HashMap<String, Resolution> = HashMap::new();
 
     // Actions that remain unpinned after the run: branch refs (which need a
     // manual pin) and refs whose resolution failed. A dry run must exit 1 for
@@ -87,12 +113,7 @@ async fn run_with_client(
                 RefType::Sha => {}
                 RefType::Branch => {
                     unpinnable += 1;
-                    report.skipped.push(PinSkip {
-                        file: workflow::display_path(file.path(), repo_root),
-                        action: format!("{}@{}", action.full_name(), action.ref_string),
-                        reason: "branch ref — pin to a SHA manually".to_string(),
-                        line: action.line_number,
-                    });
+                    report.skipped.push(branch_skip(file, repo_root, action));
                 }
                 RefType::SlidingTag | RefType::Tag => {
                     let cache_key =
@@ -112,36 +133,25 @@ async fn run_with_client(
                         }
                         Ok(hit.clone())
                     } else {
-                        match client
-                            .resolve_tag(&action.owner, &action.repo, &action.ref_string)
-                            .await
-                        {
-                            Ok(sha) => {
-                                let tag = client
-                                    .find_exact_tag(
-                                        &action.owner,
-                                        &action.repo,
-                                        &sha,
-                                        &action.ref_string,
-                                    )
-                                    .await;
-                                if !json {
-                                    eprintln!(" done");
+                        let resolution = resolve(client, action).await;
+                        if !json {
+                            eprintln!(
+                                "{}",
+                                if resolution.is_ok() {
+                                    " done"
+                                } else {
+                                    " failed"
                                 }
-                                resolve_cache.insert(cache_key, (sha.clone(), tag.clone()));
-                                Ok((sha, tag))
-                            }
-                            Err(e) => {
-                                if !json {
-                                    eprintln!(" failed");
-                                }
-                                Err(e)
-                            }
+                            );
                         }
+                        if let Ok(resolution) = &resolution {
+                            resolve_cache.insert(cache_key, resolution.clone());
+                        }
+                        resolution
                     };
 
                     match resolved {
-                        Ok((sha, tag)) => {
+                        Ok(Resolution::Tag { sha, tag }) => {
                             if action.ref_type == RefType::SlidingTag {
                                 report.skipped.push(PinSkip {
                                     file: workflow::display_path(file.path(), repo_root),
@@ -159,6 +169,10 @@ async fn run_with_client(
                                 tag,
                                 line: action.line_number,
                             });
+                        }
+                        Ok(Resolution::Branch) => {
+                            unpinnable += 1;
+                            report.skipped.push(branch_skip(file, repo_root, action));
                         }
                         Err(e) => {
                             resolution_failed = true;
@@ -199,6 +213,19 @@ async fn run_with_client(
         Ok(ExitCode::from(1))
     } else {
         Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn branch_skip(
+    file: &workflow::WorkflowFile,
+    repo_root: &Path,
+    action: &workflow::ActionRef,
+) -> PinSkip {
+    PinSkip {
+        file: workflow::display_path(file.path(), repo_root),
+        action: format!("{}@{}", action.full_name(), action.ref_string),
+        reason: "branch ref — pin to a SHA manually".to_string(),
+        line: action.line_number,
     }
 }
 
@@ -308,7 +335,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/repos/o/r/git/tags/tagobjsha"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "object": { "sha": SHA }
+                "object": { "sha": SHA, "type": "commit" }
             })))
             .mount(&server)
             .await;
@@ -409,6 +436,86 @@ mod tests {
         assert_code(code, 2);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
     }
+
+    #[tokio::test]
+    async fn version_named_branches_are_skipped_like_other_branches() {
+        for (branch_status, expected) in [(200, 0), (404, 2), (500, 2)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/git/ref/tags/v2"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "object": { "sha": SHA, "type": "commit" }
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r/git/matching-refs/tags/v2"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/repos/o/branch/git/ref/tags/v1"))
+                .respond_with(ResponseTemplate::new(404))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/repos/o/branch/git/ref/heads/v1"))
+                .respond_with(ResponseTemplate::new(branch_status).set_body_json(json!({
+                    "object": { "sha": SHA, "type": "commit" }
+                })))
+                .mount(&server)
+                .await;
+
+            let original = "jobs:\n  test:\n    steps:\n      - uses: o/branch@v1\n      - uses: o/branch@v1\n      - uses: o/r@v2\n";
+            let (dir, file) = repo_with_workflow(original);
+            let code = run_with_client(dir.path(), true, true, &client_for(&server))
+                .await
+                .unwrap();
+
+            assert_code(code, expected);
+            let written = if expected == 0 {
+                original.replace("o/r@v2", &format!("o/r@{SHA} # v2"))
+            } else {
+                original.to_string()
+            };
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+
+            let code = run_with_client(dir.path(), true, false, &client_for(&server))
+                .await
+                .unwrap();
+            assert_code(code, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn inputs_named_uses_are_left_alone() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/git/ref/tags/v2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "object": { "sha": SHA, "type": "commit" }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/o/r/git/matching-refs/tags/v2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+
+        let original = "env:\n  uses: o/r@v2\njobs:\n  test:\n    steps:\n      - uses: o/r@v2\n        with:\n          uses: o/r@v2\n";
+        let (dir, file) = repo_with_workflow(original);
+        let code = run_with_client(dir.path(), true, true, &client_for(&server))
+            .await
+            .unwrap();
+
+        assert_code(code, 0);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            original.replace("- uses: o/r@v2", &format!("- uses: o/r@{SHA} # v2"))
+        );
+    }
+
     #[tokio::test]
     async fn lookup_failure_blocks_every_pending_write() {
         for failing_status in [401, 404, 500] {

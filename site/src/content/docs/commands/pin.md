@@ -21,8 +21,9 @@ pinprick pin /path/to/repo
 - Tag refs (e.g., `@v7.0.0`) are resolved to their commit SHA via the GitHub API
 - Sliding tags (e.g., `@v7`) are resolved to the exact release version — `@v7` becomes `# v7.0.0`, not `# v7`
 - Already-pinned refs (40-char hex SHAs) are skipped silently
-- Branch refs (e.g., `@main`) are flagged — pin to a SHA manually
-- Annotated tags are followed to their underlying commit SHA
+- Branch refs (e.g., `@main`) are flagged — pin to a SHA manually. That includes a `v1` that the action publishes as a branch, and it does not stop the other refs from being pinned
+- Annotated tags, including tags of tags, are followed to their underlying commit SHA
+- `env` variables and `with` inputs named `uses` are data and are left alone
 - `docker://` container references are audited and scored separately; registry tags must be replaced with a reviewed `@sha256:` digest manually
 - Only block-style, single-line `uses:` mappings are rewritten. Flow mappings, escaped, tagged, anchored, or explicit (`? uses`) keys, multiline values, and workflows that do not parse as YAML exit 2 and block all writes rather than risking a structurally ambiguous edit
 
