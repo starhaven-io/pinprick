@@ -45,7 +45,7 @@ export const GET: APIRoute = ({ params }) => {
       headers: {
         'Content-Type': 'application/json',
         // Keep in sync with public/_headers (/audited-actions/*): the catalog
-        // and its .minisig must age out together or clients see transient
+        // and its .minisig2 must age out together or clients see transient
         // signature mismatches after a deploy.
         'Cache-Control': 'public, max-age=300, must-revalidate',
       },
