@@ -8,6 +8,7 @@
 
 use crate::audit_patterns::{URL_RE, git_clone_has_pinned_ref, has_checksum_verify};
 use regex::Regex;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 static INLINE_DIGEST_RE: LazyLock<Regex> =
@@ -260,6 +261,399 @@ fn push_shell_part(out: &mut Vec<String>, current: &mut String) {
         out.push(part.to_string());
     }
     current.clear();
+}
+
+/// One command of a script, without its comments, line continuations or the
+/// text of its here-documents.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScriptCommand {
+    /// Runs only after `&&` or `||`.
+    pub(crate) conditional: bool,
+    pub(crate) text: String,
+    pub(crate) documents: Vec<String>,
+}
+
+/// A script's commands, and whether it ends outside every quote,
+/// substitution and here-document. One that does not was misread, so the
+/// last command may hold others.
+#[derive(Debug, Default)]
+pub(crate) struct ScriptCommands {
+    pub(crate) commands: Vec<ScriptCommand>,
+    pub(crate) closed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nesting {
+    Quote,
+    /// `$(`, with how many of its parentheses are open.
+    Substitution(usize),
+    Parameter,
+    Backtick,
+}
+
+/// The quotes and expansions around a position in shell code.
+#[derive(Default)]
+struct ShellNesting {
+    stack: Vec<Nesting>,
+    unterminated: bool,
+}
+
+impl ShellNesting {
+    fn quoted(&self) -> bool {
+        self.stack.last() == Some(&Nesting::Quote)
+    }
+
+    /// Whether text here is code rather than part of a word.
+    fn in_code(&self) -> bool {
+        !matches!(self.stack.last(), Some(Nesting::Quote | Nesting::Parameter))
+    }
+
+    fn substitutes(&self) -> bool {
+        self.stack
+            .iter()
+            .any(|nesting| matches!(nesting, Nesting::Substitution(_) | Nesting::Backtick))
+    }
+
+    /// Reads one character, or one escape, single-quoted string or opening
+    /// delimiter, and returns the position after it.
+    fn advance(&mut self, code: &[char], index: usize, powershell: bool) -> usize {
+        let next = code.get(index + 1).copied();
+        match code[index] {
+            '`' if powershell => return (index + 2).min(code.len()),
+            '\\' if !powershell => return (index + 2).min(code.len()),
+            '"' if self.quoted() => {
+                self.stack.pop();
+            }
+            '"' => self.stack.push(Nesting::Quote),
+            '\'' if !self.quoted()
+                && !matches!(
+                    self.stack.as_slice(),
+                    [.., Nesting::Quote, Nesting::Parameter]
+                ) =>
+            {
+                let escapes = !powershell && index > 0 && code[index - 1] == '$';
+                let mut end = index + 1;
+                while let Some(character) = code.get(end) {
+                    match character {
+                        '\'' => return end + 1,
+                        '\\' if escapes => end += 2,
+                        _ => end += 1,
+                    }
+                }
+                self.unterminated = true;
+                return code.len();
+            }
+            '`' => match self
+                .stack
+                .iter()
+                .rposition(|nesting| *nesting == Nesting::Backtick)
+            {
+                Some(open) => self.stack.truncate(open),
+                None => self.stack.push(Nesting::Backtick),
+            },
+            '$' if next == Some('(') => {
+                self.stack.push(Nesting::Substitution(1));
+                return index + 2;
+            }
+            '$' if next == Some('{') => {
+                self.stack.push(Nesting::Parameter);
+                return index + 2;
+            }
+            '}' if self.stack.last() == Some(&Nesting::Parameter) => {
+                self.stack.pop();
+            }
+            '(' => {
+                if let Some(Nesting::Substitution(open)) = self.stack.last_mut() {
+                    *open += 1;
+                }
+            }
+            ')' => {
+                if let Some(Nesting::Substitution(open)) = self.stack.last_mut() {
+                    *open -= 1;
+                    if *open == 0 {
+                        self.stack.pop();
+                    }
+                }
+            }
+            _ => {}
+        }
+        index + 1
+    }
+}
+
+/// Splits a script into commands. Command substitutions stay whole in the
+/// command that holds them.
+pub(crate) fn script_commands(script: &str, powershell: bool) -> ScriptCommands {
+    let code: Vec<char> = script.chars().collect();
+    let arithmetic = arithmetic_ends(&code);
+    let mut nesting = ShellNesting::default();
+    let mut out = ScriptCommands::default();
+    let mut current = ScriptCommand::default();
+    // Each here-document's delimiter, whether its tabs are stripped, and the
+    // command that reads it.
+    let mut pending: Vec<(String, bool, usize)> = Vec::new();
+    let mut index = 0;
+    while let Some(&character) = code.get(index) {
+        let next = code.get(index + 1).copied();
+        let escape = if powershell { '`' } else { '\\' };
+        if character == escape && next == Some('\n') {
+            index += 2;
+            continue;
+        }
+        let opens = index + usize::from(character == '$');
+        if (opens > index || nesting.in_code())
+            && let Some(end) = arithmetic.get(&opens).filter(|_| !powershell)
+        {
+            current.text.extend(&code[index..*end]);
+            index = *end;
+            continue;
+        }
+        if nesting.in_code() {
+            if let Some(end) = comment_end(&code, index, powershell, &nesting) {
+                index = end;
+                continue;
+            }
+            if powershell && let Some((text, end)) = here_string(&code, index) {
+                nesting.unterminated |= end.is_none();
+                current.text.push('"');
+                current.text.push_str(&text.replace(['"', '\n'], " "));
+                current.text.push('"');
+                current.documents.push(text);
+                index = end.unwrap_or(code.len());
+                continue;
+            }
+            if !powershell && character == '<' && next == Some('<') {
+                if code.get(index + 2) == Some(&'<') {
+                    current.text.push_str("<<<");
+                    index += 3;
+                    continue;
+                }
+                if let Some((delimiter, strips_tabs, end)) = document_delimiter(&code, index + 2) {
+                    pending.push((delimiter, strips_tabs, out.commands.len()));
+                    // The text itself is scanned apart from the command.
+                    current.text.push_str("</dev/stdin");
+                    index = end;
+                    continue;
+                }
+            }
+        }
+        if character == '\n' && !pending.is_empty() {
+            index += 1;
+            for (delimiter, strips_tabs, reader) in pending.drain(..) {
+                let (document, end) = document_text(&code, index, &delimiter, strips_tabs);
+                nesting.unterminated |= end.is_none();
+                index = end.unwrap_or(code.len());
+                match out.commands.get_mut(reader) {
+                    Some(command) => command.documents.push(document),
+                    None => current.documents.push(document),
+                }
+            }
+            // The line break after the command still ends it.
+            index -= 1;
+            if code.get(index) != Some(&'\n') {
+                break;
+            }
+        }
+        if nesting.stack.is_empty() {
+            let doubled = matches!(character, '&' | '|') && next == Some(character);
+            if matches!(character, ';' | '\n') || doubled {
+                index += 1 + usize::from(doubled);
+                let text = current.text.trim();
+                // An operator at the end of a line continues it.
+                if character == '\n' && (text.is_empty() || text.ends_with('|')) {
+                    current.text.push(' ');
+                    continue;
+                }
+                if !text.is_empty() {
+                    current.text = text.to_string();
+                    out.commands.push(std::mem::take(&mut current));
+                }
+                current.conditional = doubled;
+                continue;
+            }
+        }
+        let end = nesting.advance(&code, index, powershell);
+        current.text.extend(&code[index..end]);
+        index = end;
+    }
+    current.text = current.text.trim().to_string();
+    if !current.text.is_empty() {
+        out.commands.push(current);
+    }
+    out.closed = nesting.stack.is_empty() && !nesting.unterminated && pending.is_empty();
+    out
+}
+
+/// The bodies of a command's outermost `$(...)` and backtick substitutions,
+/// including any inside a quoted string another shell may run.
+pub(crate) fn command_substitutions(command: &str, powershell: bool) -> Vec<String> {
+    let code: Vec<char> = command.chars().collect();
+    let mut bodies = Vec::new();
+    let mut index = 0;
+    while index < code.len() {
+        let opened = match code[index] {
+            '$' if code.get(index + 1) == Some(&'(') => 2,
+            '`' if !powershell => 1,
+            _ => {
+                index += 1;
+                continue;
+            }
+        };
+        let start = index + opened;
+        let mut nesting = ShellNesting::default();
+        index = nesting.advance(&code, index, powershell);
+        let mut end = index;
+        while index < code.len() && nesting.substitutes() {
+            end = index;
+            index = nesting.advance(&code, index, powershell);
+        }
+        // Unterminated text is kept: it may still be a command.
+        if nesting.substitutes() || nesting.unterminated {
+            end = code.len();
+        }
+        bodies.push(code[start.min(end)..end].iter().collect());
+    }
+    bodies
+}
+
+/// Where the comment that starts at `index`, if any, ends.
+fn comment_end(
+    code: &[char],
+    index: usize,
+    powershell: bool,
+    nesting: &ShellNesting,
+) -> Option<usize> {
+    if powershell && code[index] == '<' && code.get(index + 1) == Some(&'#') {
+        let end = code[index + 2..]
+            .windows(2)
+            .position(|pair| pair == ['#', '>']);
+        return Some(end.map_or(code.len(), |end| index + 4 + end));
+    }
+    let starts_word = index == 0
+        || code[index - 1].is_whitespace()
+        || matches!(code[index - 1], ';' | '&' | '|' | '(' | ')')
+        || powershell && matches!(code[index - 1], '{' | '}' | ',' | '=');
+    if code[index] != '#' || !starts_word {
+        return None;
+    }
+    let backtick = nesting.stack.contains(&Nesting::Backtick);
+    let length = code[index..]
+        .iter()
+        .position(|character| *character == '\n' || backtick && *character == '`');
+    Some(length.map_or(code.len(), |length| index + length))
+}
+
+/// The end of every `((...))`, by where it starts. Its `<<`, `#` and `;` are
+/// operators, not shell syntax.
+fn arithmetic_ends(code: &[char]) -> HashMap<usize, usize> {
+    let mut ends = HashMap::new();
+    let mut open = Vec::new();
+    let mut inner_close = None;
+    for (index, character) in code.iter().enumerate() {
+        match character {
+            '(' => open.push(index),
+            ')' => {
+                let Some(start) = open.pop() else {
+                    continue;
+                };
+                if inner_close == Some((start + 1, index.wrapping_sub(1))) {
+                    ends.insert(start, index + 1);
+                }
+                inner_close = Some((start, index));
+            }
+            _ => {}
+        }
+    }
+    ends
+}
+
+/// A here-document's delimiter after `<<`, whether `-` strips its tabs, and
+/// where the word ends.
+fn document_delimiter(code: &[char], start: usize) -> Option<(String, bool, usize)> {
+    let strips_tabs = code.get(start) == Some(&'-');
+    let mut index = start + usize::from(strips_tabs);
+    while matches!(code.get(index), Some(' ' | '\t')) {
+        index += 1;
+    }
+    let first = index;
+    let mut delimiter = String::new();
+    while let Some(&character) = code.get(index) {
+        match character {
+            '\'' | '"' => {
+                let length = code[index + 1..]
+                    .iter()
+                    .position(|candidate| *candidate == character)?;
+                delimiter.extend(&code[index + 1..index + 1 + length]);
+                index += length + 2;
+            }
+            '\\' => {
+                delimiter.extend(code.get(index + 1));
+                index += 2;
+            }
+            ';' | '&' | '|' | '<' | '>' | '(' | ')' => break,
+            character if character.is_whitespace() => break,
+            character => {
+                delimiter.push(character);
+                index += 1;
+            }
+        }
+    }
+    (index > first).then_some((delimiter, strips_tabs, index.min(code.len())))
+}
+
+/// A here-document's text from `start`, and where the line after its
+/// delimiter starts, or `None` without one.
+fn document_text(
+    code: &[char],
+    start: usize,
+    delimiter: &str,
+    strips_tabs: bool,
+) -> (String, Option<usize>) {
+    let mut document = String::new();
+    let mut index = start;
+    while index < code.len() {
+        let end = code[index..]
+            .iter()
+            .position(|character| *character == '\n')
+            .map_or(code.len(), |length| index + length);
+        let line: String = code[index..end].iter().collect();
+        let line = if strips_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            &line
+        };
+        index = end + 1;
+        if line.trim_end_matches('\r') == delimiter {
+            return (document, Some(index));
+        }
+        document.push_str(line);
+        document.push('\n');
+    }
+    (document, None)
+}
+
+/// A PowerShell here-string's text and where it ends, when one starts at
+/// `index`.
+fn here_string(code: &[char], index: usize) -> Option<(String, Option<usize>)> {
+    let quote = match (code[index], code.get(index + 1)) {
+        ('@', Some(quote @ ('"' | '\''))) => *quote,
+        _ => return None,
+    };
+    let line = code[index + 2..]
+        .iter()
+        .position(|character| *character == '\n')?;
+    if !code[index + 2..index + 2 + line]
+        .iter()
+        .all(|character| character.is_whitespace())
+    {
+        return None;
+    }
+    let start = index + 2 + line;
+    let end = code[start..]
+        .windows(3)
+        .position(|window| window == ['\n', quote, '@']);
+    let text = &code[start + 1..end.map_or(code.len(), |end| (start + end).max(start + 1))];
+    Some((text.iter().collect(), end.map(|end| start + end + 3)))
 }
 
 pub(crate) fn shell_words(command: &str) -> Vec<String> {
@@ -2511,6 +2905,106 @@ fn normalize_path_token(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn commands(script: &str) -> Vec<String> {
+        script_commands(script, false)
+            .commands
+            .into_iter()
+            .map(|command| command.text)
+            .collect()
+    }
+
+    #[test]
+    fn script_commands_skip_comments_and_join_continuations() {
+        assert_eq!(
+            commands("# don't stop\na # it's \"fine\n\nb \\\n  --flag; c"),
+            ["a", "b   --flag", "c"]
+        );
+        assert_eq!(
+            commands("echo a#b ${#c} \"$#\"; d"),
+            ["echo a#b ${#c} \"$#\"", "d"]
+        );
+        assert_eq!(commands("a |\n b\nc"), ["a |  b", "c"]);
+    }
+
+    #[test]
+    fn script_commands_keep_quotes_and_substitutions_whole() {
+        for command in [
+            "a \"b; c\"",
+            "a 'b\nc'",
+            "a $(b; c # don't\n)",
+            "a \"$(b \"c; d\")\"",
+            "a `b; c`",
+            "a ${b:-\"c;d\"}",
+            "a $'it\\'s; b'",
+            "a \"${b:-it's}\"",
+            "a $((1 << 2))",
+            "((a <<= 1))",
+        ] {
+            let script = script_commands(&format!("{command}\nlast"), false);
+            assert!(script.closed, "{command}");
+            assert_eq!(script.commands.len(), 2, "{command}");
+            assert_eq!(script.commands[1].text, "last", "{command}");
+        }
+    }
+
+    #[test]
+    fn script_commands_separate_here_documents() {
+        let script = script_commands(
+            "cat <<A <<-'B' && b\nit's\nA\n\tdon't \"\n\tB\nc <<< \"d\"",
+            false,
+        );
+        assert!(script.closed);
+        let texts: Vec<_> = script
+            .commands
+            .iter()
+            .map(|command| (command.conditional, command.text.as_str()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                (false, "cat </dev/stdin </dev/stdin"),
+                (true, "b"),
+                (false, "c <<< \"d\""),
+            ]
+        );
+        assert_eq!(script.commands[0].documents, ["it's\n", "don't \"\n"]);
+    }
+
+    #[test]
+    fn script_commands_report_an_unclosed_script() {
+        for script in ["a 'b", "a \"b", "a $(b", "a `b", "cat <<A\nb", "a ${b"] {
+            assert!(!script_commands(script, false).closed, "{script}");
+        }
+    }
+
+    #[test]
+    fn powershell_script_commands_follow_its_syntax() {
+        let script = script_commands(
+            "<# it's #>\n# don't\n$a = @\"\nit's\n\"@\nb `\n  -c 'C:\\'\nd",
+            true,
+        );
+        assert!(script.closed);
+        let texts: Vec<_> = script
+            .commands
+            .iter()
+            .map(|command| command.text.as_str())
+            .collect();
+        assert_eq!(texts, ["$a = \"it's\"", "b   -c 'C:\\'", "d"]);
+        assert_eq!(script.commands[0].documents, ["it's"]);
+    }
+
+    #[test]
+    fn command_substitutions_are_found_in_and_out_of_quotes() {
+        for (command, bodies) in [
+            ("a \"$(b \")\" c)\"", vec!["b \")\" c"]),
+            ("a '$(b)' `c`", vec!["b", "c"]),
+            ("a $(b $(c)) $(d)", vec!["b $(c)", "d"]),
+            ("a $(b 'c", vec!["b 'c"]),
+        ] {
+            assert_eq!(command_substitutions(command, false), bodies, "{command}");
+        }
+    }
 
     #[test]
     fn wrapped_interpreters_receive_piped_fetches() {

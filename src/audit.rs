@@ -2256,7 +2256,7 @@ pub(crate) fn scan_py_content(
     }
 }
 
-fn python_line_without_comment(line: &str) -> String {
+pub(crate) fn python_line_without_comment(line: &str) -> String {
     let mut output = String::with_capacity(line.len());
     let mut quote = None;
     let mut escaped = false;

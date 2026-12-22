@@ -104,8 +104,50 @@ static SHELL_PATH_SUBSTITUTION_RE: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .unwrap()
 });
-static SHELL_ACTION_PATH_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\{GITHUB_ACTION_PATH\}|\$GITHUB_ACTION_PATH\b").unwrap());
+/// The action path, also without a trailing slash or with a default the
+/// runner makes unused.
+static SHELL_ACTION_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\$\{GITHUB_ACTION_PATH(?:%{1,2}/|:?[-=?][^{}]*)?\}|\$GITHUB_ACTION_PATH\b")
+        .unwrap()
+});
+/// An expansion that edits the action path.
+static SHELL_EDITED_ACTION_PATH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$\{!?GITHUB_ACTION_PATH[^A-Za-z0-9_}][^}]*\}").unwrap());
+/// The file whose lines the runner adds to later steps' `PATH`.
+static SEARCH_PATH_FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bGITHUB_PATH\b|\bgithub\.path\b|\bGITHUB_ENV\b.*\bPATH=|\bPATH=.*\bGITHUB_ENV\b")
+        .unwrap()
+});
+static SEARCH_PATH_ASSIGNMENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|\s)PATH\+?=|^(?:export|declare|typeset|readonly|local|env)\s.*["']PATH\+?="#)
+        .unwrap()
+});
+static POWERSHELL_SEARCH_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\$\{?env:path\}?\s*\+?=|SetEnvironmentVariable\(\s*["']?path\b"#).unwrap()
+});
+static PYTHON_SEARCH_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"\bGITHUB_PATH\b|\benviron\[\s*["']PATH["']\s*\]\s*(?:\+=|=[^=])"#,
+        r#"|\bputenv\(\s*["']PATH["']|["']PATH["']\s*:|\bupdate\([^)]*\bPATH\s*="#,
+    ))
+    .unwrap()
+});
+static SHELL_POSITIONAL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$(?:[1-9@*]|\{[1-9@*])").unwrap());
+static SHELL_GROUP_OUTPUT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\}|\)|done|fi|esac)?\s*(?:>|\|)").unwrap());
+/// A `case` branch's pattern. One in parentheses of its own is told from a
+/// subshell by holding nothing a command path needs.
+static SHELL_CASE_PATTERN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"^(?:\((?:[^\s()$`/|]|\s*\|\s*)+"#,
+        r#"|(?:"[^"]*"|'[^']*'|[^\s()"'|]|\s*\|\s*)+)\)\s*"#,
+    ))
+    .unwrap()
+});
+static WORKING_DIRECTORY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\bpwd\b|\bGet-Location\b|(?:^|[\s"'])\.(?:[\s"'/]|$)"#).unwrap()
+});
 static SHELL_VARIABLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\$\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)(?P<modifier>[^}]*)\}|\$(?P<plain>[A-Za-z_][A-Za-z0-9_]*)")
         .unwrap()
@@ -535,6 +577,12 @@ fn composite_helpers(yaml: &Value, base: &str) -> (Vec<CompositeHelper>, bool) {
             },
         };
         let first = executions.len();
+        if step.env.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("PATH")
+                && mentions_action_path(&normalize_action_path_spellings(value))
+        }) {
+            executions.push(LocatedExecution::unresolved(SourceFileKind::Shell));
+        }
         let program = step
             .shell
             .and_then(|shell| shell.split_whitespace().next())
@@ -792,13 +840,14 @@ fn normalize_action_path_spellings(value: &str) -> String {
         ACTION_PATH_EXPRESSION_RE.replace_all(value, regex::NoExpand("${GITHUB_ACTION_PATH}"));
     let value =
         POWERSHELL_ACTION_PATH_RE.replace_all(&value, regex::NoExpand("${GITHUB_ACTION_PATH}"));
+    let value = SHELL_ACTION_PATH_RE.replace_all(&value, regex::NoExpand("${GITHUB_ACTION_PATH}"));
     JOIN_PATH_ACTION_RE
         .replace_all(&value, "${root}/${child}")
         .into_owned()
 }
 
 fn mentions_action_path(value: &str) -> bool {
-    value.contains("${GITHUB_ACTION_PATH}")
+    value.contains("${GITHUB_ACTION_PATH")
         || value.contains("$GITHUB_ACTION_PATH")
         || value.contains("$PSScriptRoot")
 }
@@ -1066,7 +1115,11 @@ fn is_shell_source(path: &str) -> bool {
     path.ends_with(".sh")
         || path.ends_with(".bash")
         || path.ends_with(".zsh")
-        || path.ends_with(".ps1")
+        || is_powershell_source(path)
+}
+
+fn is_powershell_source(path: &str) -> bool {
+    path.ends_with(".ps1") || path.ends_with(".psm1")
 }
 
 fn is_reusable_workflow(path: &str) -> bool {
@@ -1150,6 +1203,15 @@ fn follow_source_dependencies(
         .flat_map(|yaml| inline_javascript(&yaml))
         .map(|code| crate::audit_javascript::builtin_use("", &code))
         .collect();
+    let container_entrypoints: Vec<(String, ContainerEntrypoints)> = sources
+        .iter()
+        .filter(|(_, kind, _)| *kind == SourceFileKind::ActionYml)
+        .filter_map(|(path, _, content)| {
+            let yaml = serde_norway::from_str::<Value>(content).ok()?;
+            let dockerfile = action_yml_dockerfile_path(&yaml, path_parent(path))?;
+            Some((dockerfile, ContainerEntrypoints::of(&yaml)))
+        })
+        .collect();
     let native_modules = !uses.is_empty()
         && !uses
             .iter()
@@ -1159,6 +1221,12 @@ fn follow_source_dependencies(
         .iter()
         .chain(&inline_uses)
         .any(|use_| use_.other_loader_replacement);
+    let mut module_loads: HashMap<_, _> = sources
+        .iter()
+        .filter(|(_, kind, _)| *kind == SourceFileKind::JavaScript)
+        .zip(&mut uses)
+        .map(|((path, _, _), use_)| (path.clone(), std::mem::take(&mut use_.loads)))
+        .collect();
     let dynamic_evaluations: HashMap<_, _> = sources
         .iter()
         .filter(|(_, kind, _)| *kind == SourceFileKind::JavaScript)
@@ -1196,50 +1264,47 @@ fn follow_source_dependencies(
             SourceFileKind::JavaScript => {
                 let code = strip_javascript_comments(&content);
                 let quotes = crate::audit::JavaScriptQuoteIndex::new(&code);
-                for captures in JS_LOCAL_DEPENDENCY_RE.captures_iter(&code) {
-                    if relocated.contains(&path) {
-                        complete = false;
-                    }
-                    let Some(dependency) = captures.name("path") else {
-                        complete = false;
-                        continue;
-                    };
-                    complete &= include_remote_javascript_dependency(
-                        &available,
-                        targets,
-                        &path,
-                        dependency.as_str(),
+                let loads = module_loads.remove(&path).unwrap_or_default();
+                complete &= loads.complete;
+                // A string may hold a module another process runs.
+                let mut specifiers = loads.specifiers;
+                specifiers.extend(
+                    JS_LOCAL_DEPENDENCY_RE
+                        .captures_iter(&code)
+                        .map(|captures| captures["path"].to_string()),
+                );
+                // A source that does not parse still names files in its text.
+                if !loads.complete {
+                    specifiers.extend(
+                        JS_LOADER_CALL_RE
+                            .captures_iter(&code)
+                            .filter(|captures| !quotes.is_quoted(captures.get_match().start()))
+                            .filter_map(|captures| {
+                                exact_javascript_loader_specifier(captures["argument"].trim())
+                                    .filter(|specifier| {
+                                        crate::audit_javascript::is_relative_specifier(specifier)
+                                    })
+                                    .map(str::to_string)
+                            }),
                     );
                 }
-                for captures in JS_LOADER_CALL_RE.captures_iter(&code) {
-                    if captures
-                        .get(0)
-                        .is_some_and(|matched| quotes.is_quoted(matched.start()))
-                    {
-                        continue;
-                    }
-                    let Some(argument) = captures.name("argument") else {
-                        complete = false;
-                        continue;
-                    };
-                    let argument = argument.as_str().trim();
-                    if let Some(dependency) = exact_javascript_loader_specifier(argument) {
-                        if dependency.starts_with("./") || dependency.starts_with("../") {
-                            if relocated.contains(&path) {
-                                complete = false;
-                            }
-                            complete &= include_remote_javascript_dependency(
-                                &available, targets, &path, dependency,
-                            );
-                        }
-                    } else if !argument.chars().all(|character| character.is_ascii_digit()) {
-                        complete = false;
-                    }
+                for specifier in specifiers {
+                    complete &= !relocated.contains(&path)
+                        & include_remote_javascript_dependency(
+                            &available, targets, &path, &specifier,
+                        );
+                }
+                for chunks in &loads.chunks {
+                    complete &= !relocated.contains(&path)
+                        & include_javascript_chunks(&available, targets, &path, chunks);
                 }
                 let (executed_strings, executed_strings_complete) =
                     executed_javascript_string_literals(&code, &quotes);
                 complete &= executed_strings_complete;
-                for executed in executed_strings {
+                for executed in executed_strings
+                    .into_iter()
+                    .chain(loads.evaluated.iter().map(String::as_str))
+                {
                     for captures in JS_LOADER_CALL_RE.captures_iter(executed) {
                         let Some(argument) = captures.name("argument") else {
                             complete = false;
@@ -1247,7 +1312,7 @@ fn follow_source_dependencies(
                         };
                         let argument = argument.as_str().trim();
                         if let Some(dependency) = exact_javascript_loader_specifier(argument) {
-                            if dependency.starts_with("./") || dependency.starts_with("../") {
+                            if crate::audit_javascript::is_relative_specifier(dependency) {
                                 if relocated.contains(&path) {
                                     complete = false;
                                 }
@@ -1347,7 +1412,13 @@ fn follow_source_dependencies(
                         complete = false;
                     }
                 }
-                for captures in PYTHON_SIBLING_IMPORT_RE.captures_iter(&content) {
+                let code = content
+                    .lines()
+                    .map(crate::audit::python_line_without_comment)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .replace("\\\n", " ");
+                for captures in PYTHON_SIBLING_IMPORT_RE.captures_iter(&code) {
                     let modules: Vec<_> = if let Some(module) = captures.name("from") {
                         vec![module.as_str()]
                     } else {
@@ -1399,9 +1470,11 @@ fn follow_source_dependencies(
                 }
             }
             SourceFileKind::Shell => {
-                for mut execution in
-                    shell_located_executions(&content, path.ends_with(".ps1"), context.directory)
-                {
+                for mut execution in shell_located_executions(
+                    &content,
+                    is_powershell_source(&path),
+                    context.directory,
+                ) {
                     if relocated.contains(&path) {
                         execution.unbind_self_location();
                     }
@@ -1446,6 +1519,8 @@ fn follow_source_dependencies(
                 }
             }
             SourceFileKind::Dockerfile => {
+                // The runner builds from the Dockerfile's own directory.
+                let build_context = path_parent(&path);
                 let (sources, parsed) = docker_local_source_paths(&content);
                 complete &= parsed;
                 for source in sources {
@@ -1453,18 +1528,26 @@ fn follow_source_dependencies(
                         &available,
                         tree_complete,
                         targets,
-                        action_base,
+                        build_context,
                         &source,
                     );
                 }
-                for execution in dockerfile_located_executions(&content, &available, action_base) {
+                let entrypoints: Vec<_> = container_entrypoints
+                    .iter()
+                    .filter(|(dockerfile, _)| *dockerfile == path)
+                    .map(|(_, entrypoints)| entrypoints)
+                    .collect();
+                complete &= entrypoints.iter().all(|entrypoints| entrypoints.complete);
+                for execution in
+                    dockerfile_located_executions(&content, &available, build_context, &entrypoints)
+                {
                     complete &= include_located_execution(
                         &available,
                         targets,
                         contexts,
                         relocated,
                         &path,
-                        action_base,
+                        build_context,
                         &execution,
                     );
                 }
@@ -2048,6 +2131,20 @@ fn stage_located_executions(
                 executions,
             );
         }
+        Interpreter::Other if imports_powershell_module(program, stage.get(index + 1)) => {
+            for operand in &stage[index + 1..] {
+                if is_location_derived(operand) {
+                    executions.push(LocatedExecution::of(operand, SourceFileKind::Shell));
+                } else if operand.starts_with('.') && program.eq_ignore_ascii_case("using") {
+                    // Resolved against the script, not the working directory.
+                    let path = format!("{SELF_LOCATION}/{operand}");
+                    executions.push(LocatedExecution::of(&path, SourceFileKind::Shell));
+                } else if operand.starts_with('.') {
+                    relative_execution(operand, SourceFileKind::Shell, directory, executions);
+                }
+            }
+            return None;
+        }
         Interpreter::Other => {
             dynamic_program_operands(program, &stage[index + 1..], executions);
             // A program named by a relative path runs from the current directory.
@@ -2188,6 +2285,14 @@ fn stage_located_executions(
         return None;
     }
     Some(kind)
+}
+
+/// PowerShell's `Import-Module` and `using module`, which run a module file.
+fn imports_powershell_module(program: &str, next: Option<&String>) -> bool {
+    program.eq_ignore_ascii_case("Import-Module")
+        || program.eq_ignore_ascii_case("ipmo")
+        || program.eq_ignore_ascii_case("using")
+            && next.is_some_and(|word| word.eq_ignore_ascii_case("module"))
 }
 
 /// A module Node loads before the program: a file when it is a location or a
@@ -2426,17 +2531,45 @@ pub(crate) fn shell_script_executions(
     let mut frames: Vec<ShellFrame> = Vec::new();
     let mut chain: Option<ShellLocationState> = None;
     let mut function_pending = false;
-    for (conditional, raw) in shell_command_sequence(&content) {
-        match (conditional, chain.take()) {
+    let script = crate::audit_shell::script_commands(&content, powershell);
+    if script
+        .commands
+        .iter()
+        .any(|command| relays_search_path(&command.text))
+        && is_location_derived(&normalize_shell_locations(
+            &content,
+            &HashMap::new(),
+            powershell,
+        ))
+    {
+        executions.push(LocatedExecution::unresolved(SourceFileKind::Shell));
+    }
+    // A misread end may hide commands that run from a location.
+    if !script.closed
+        && (state.directory != LocatedDirectory::Caller
+            || is_location_derived(&normalize_shell_locations(
+                &content,
+                &state.variables,
+                powershell,
+            )))
+    {
+        executions.push(LocatedExecution::unresolved(SourceFileKind::Shell));
+    }
+    for command in &script.commands {
+        match (command.conditional, chain.take()) {
             (true, entry) => chain = Some(entry.unwrap_or_else(|| state.clone())),
             (false, Some(entry)) => state = entry.merge(&state),
             (false, None) => {}
         }
-        let mut text = raw.trim();
-        if text.starts_with('#') {
-            continue;
-        }
+        let mut text = command.text.as_str();
         loop {
+            if let Some(ShellFrame::Case(entry)) = frames.last()
+                && let Some(pattern) = SHELL_CASE_PATTERN_RE.find(text)
+            {
+                state = entry.merge(&state);
+                text = &text[pattern.end()..];
+                continue;
+            }
             if let Some(rest) = text.strip_prefix('(')
                 && !rest.starts_with('(')
             {
@@ -2488,9 +2621,16 @@ pub(crate) fn shell_script_executions(
                     Some(ShellFrame::Group) | None => {}
                 },
                 "case" => {
+                    let subject = rest
+                        .find(" in ")
+                        .or_else(|| rest.ends_with(" in").then(|| rest.len() - " in".len()));
+                    let (subject, branch) = rest.split_at(subject.unwrap_or(rest.len()));
+                    // The subject is data, but may substitute a command.
+                    let subject = format!(": {subject}");
+                    shell_command_executions(&subject, powershell, scan, &mut state, executions);
                     frames.push(ShellFrame::Case(state.clone()));
-                    text = "";
-                    break;
+                    text = branch.strip_prefix(" in").unwrap_or("").trim_start();
+                    continue;
                 }
                 "{" => frames.push(if std::mem::take(&mut function_pending) {
                     ShellFrame::Conditional(state.clone())
@@ -2505,14 +2645,6 @@ pub(crate) fn shell_script_executions(
                     continue;
                 }
                 _ if word.ends_with("()") => function_pending = true,
-                _ if word.ends_with(')')
-                    && !word.contains('(')
-                    && matches!(frames.last(), Some(ShellFrame::Case(_))) =>
-                {
-                    if let Some(ShellFrame::Case(entry)) = frames.last() {
-                        state = entry.merge(&state);
-                    }
-                }
                 _ => break,
             }
             text = rest;
@@ -2524,6 +2656,16 @@ pub(crate) fn shell_script_executions(
         }
         if !text.is_empty() {
             shell_command_executions(text, powershell, scan, &mut state, executions);
+        }
+        for document in &command.documents {
+            shell_document_executions(
+                document,
+                &command.text,
+                powershell,
+                scan,
+                &state,
+                executions,
+            );
         }
         for _ in 0..closes {
             if let Some(ShellFrame::Subshell(entry)) = frames.pop() {
@@ -2537,58 +2679,66 @@ pub(crate) fn shell_script_executions(
     let _ = state;
 }
 
-/// Splits a script into commands, each marked when it runs only after
-/// `&&` or `||`.
-fn shell_command_sequence(script: &str) -> Vec<(bool, &str)> {
-    let mut commands = Vec::new();
-    let mut start = 0;
-    let mut conditional = false;
-    let mut quote = None;
-    let mut escaped = false;
-    let mut characters = script.char_indices().peekable();
-    while let Some((index, character)) = characters.next() {
-        if escaped {
-            escaped = false;
-            continue;
+/// Follows a here-document as a script, since the command that reads it, or
+/// a file it is written to, may run it. Another interpreter's code is only
+/// checked for a location.
+fn shell_document_executions(
+    document: &str,
+    command: &str,
+    powershell: bool,
+    scan: ShellScan,
+    state: &ShellLocationState,
+    executions: &mut Vec<LocatedExecution>,
+) {
+    let foreign = shell_words(command).iter().any(|word| {
+        matches!(
+            script_interpreter(word),
+            Interpreter::Script(_, InterpreterFamily::Python | InterpreterFamily::Node)
+                | Interpreter::Unsupported
+        )
+    });
+    if foreign || scan.depth >= MAX_LOCATION_DEPTH {
+        if is_location_derived(&normalize_shell_locations(
+            document,
+            &state.variables,
+            powershell,
+        )) {
+            executions.push(LocatedExecution::unresolved(SourceFileKind::Shell));
         }
-        if character == '\\' && quote != Some('\'') {
-            escaped = true;
-            continue;
-        }
-        if matches!(character, '\'' | '"') {
-            quote = match quote {
-                None => Some(character),
-                Some(open) if open == character => None,
-                other => other,
-            };
-            continue;
-        }
-        if quote.is_some() {
-            continue;
-        }
-        let doubled = matches!(character, '&' | '|')
-            && characters
-                .peek()
-                .is_some_and(|(_, next)| *next == character);
-        if matches!(character, ';' | '\n') || doubled {
-            let command = script[start..index].trim();
-            if !command.is_empty() {
-                commands.push((conditional, command));
-            }
-            if doubled {
-                characters.next();
-            }
-            conditional = doubled;
-            start = characters
-                .peek()
-                .map_or(script.len(), |(next_index, _)| *next_index);
-        }
+        return;
     }
-    let command = script[start..].trim();
-    if !command.is_empty() {
-        commands.push((conditional, command));
-    }
-    commands
+    shell_script_executions(
+        document,
+        powershell,
+        ShellScan {
+            depth: scan.depth + 1,
+            ..scan
+        },
+        state.clone(),
+        executions,
+    );
+}
+
+/// Whether a command adds to the search path something it is handed: a
+/// function's argument, or the output of a redirected group or loop.
+fn relays_search_path(command: &str) -> bool {
+    let handed = SHELL_POSITIONAL_RE.is_match(command);
+    SEARCH_PATH_FILE_RE.is_match(command) && (handed || SHELL_GROUP_OUTPUT_RE.is_match(command))
+        || handed && SEARCH_PATH_ASSIGNMENT_RE.is_match(command)
+}
+
+/// Whether a command puts a location on the search path, so that a bare
+/// command name may later run one of its files. `command` is normalized.
+fn extends_search_path(command: &str, powershell: bool, directory: &LocatedDirectory) -> bool {
+    let located = is_location_derived(command)
+        || *directory != LocatedDirectory::Caller && WORKING_DIRECTORY_RE.is_match(command);
+    located
+        && (SEARCH_PATH_FILE_RE.is_match(command)
+            || if powershell {
+                POWERSHELL_SEARCH_PATH_RE.is_match(command)
+            } else {
+                SEARCH_PATH_ASSIGNMENT_RE.is_match(command)
+            })
 }
 
 /// Applies one simple command to the state and records its executions.
@@ -2600,6 +2750,19 @@ fn shell_command_executions(
     executions: &mut Vec<LocatedExecution>,
 ) {
     if powershell && let Some(captures) = POWERSHELL_ASSIGNMENT_RE.captures(raw) {
+        let command = captures["value"].trim_start_matches(['(', ' ']);
+        if command.starts_with(|character: char| {
+            character.is_ascii_alphabetic() || matches!(character, '&' | '.')
+        }) && bound_location(&normalize_shell_locations(
+            command,
+            &state.variables,
+            powershell,
+        ))
+        .is_none()
+        {
+            let command = command.trim_end_matches([')', ' ']);
+            shell_command_executions(command, powershell, scan, &mut state.clone(), executions);
+        }
         let value = normalize_shell_locations(&captures["value"], &state.variables, powershell);
         let value = value.trim().trim_matches(['"', '\'']);
         assign_shell_variable(
@@ -2610,10 +2773,13 @@ fn shell_command_executions(
         return;
     }
     let command = normalize_shell_locations(raw, &state.variables, powershell);
-    for inner in command_substitutions(&command) {
+    if extends_search_path(&command, powershell, &state.directory) {
+        executions.push(LocatedExecution::unresolved(SourceFileKind::Shell));
+    }
+    for inner in crate::audit_shell::command_substitutions(&command, powershell) {
         if scan.depth < MAX_LOCATION_DEPTH {
             shell_script_executions(
-                inner,
+                &inner,
                 powershell,
                 ShellScan {
                     depth: scan.depth + 1,
@@ -2622,7 +2788,7 @@ fn shell_command_executions(
                 state.clone(),
                 executions,
             );
-        } else if is_location_derived(inner) {
+        } else if is_location_derived(&inner) {
             executions.push(LocatedExecution::unresolved(SourceFileKind::Shell));
         }
     }
@@ -2807,6 +2973,9 @@ fn normalize_shell_locations(
     normalized = SHELL_ACTION_PATH_RE
         .replace_all(&normalized, regex::NoExpand(ACTION_LOCATION))
         .into_owned();
+    normalized = SHELL_EDITED_ACTION_PATH_RE
+        .replace_all(&normalized, regex::NoExpand(UNRESOLVED_LOCATION))
+        .into_owned();
     if powershell {
         normalized = POWERSHELL_SCRIPT_ROOT_RE
             .replace_all(&normalized, regex::NoExpand(SELF_LOCATION))
@@ -2854,44 +3023,6 @@ fn normalize_shell_locations(
             .into_owned();
     }
     normalized
-}
-
-/// The bodies of top-level `$(...)` and backtick substitutions.
-fn command_substitutions(command: &str) -> Vec<&str> {
-    let mut bodies = Vec::new();
-    let bytes = command.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'$' && bytes.get(index + 1) == Some(&b'(') {
-            let start = index + 2;
-            let mut depth = 1usize;
-            let mut end = start;
-            while end < bytes.len() && depth > 0 {
-                match bytes[end] {
-                    b'(' => depth += 1,
-                    b')' => depth -= 1,
-                    _ => {}
-                }
-                end += 1;
-            }
-            if depth == 0 {
-                bodies.push(&command[start..end - 1]);
-            }
-            index = end;
-        } else if bytes[index] == b'`' {
-            let start = index + 1;
-            match command[start..].find('`') {
-                Some(length) => {
-                    bodies.push(&command[start..start + length]);
-                    index = start + length + 1;
-                }
-                None => break,
-            }
-        } else {
-            index += 1;
-        }
-    }
-    bodies
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4034,7 +4165,18 @@ fn python_located_executions(
             }
         }
     }
+    if PYTHON_SEARCH_PATH_RE.is_match(content) && python_names_location(content, context) {
+        executions.push(LocatedExecution::unresolved(SourceFileKind::Shell));
+    }
     (executions, modules)
+}
+
+fn python_names_location(content: &str, context: &SourceContext) -> bool {
+    python_mentions_location(content)
+        || context
+            .environment
+            .iter()
+            .any(|(name, _)| content.contains(name.as_str()))
 }
 
 fn python_located_executions_mode(
@@ -4056,11 +4198,7 @@ fn python_located_executions_mode(
                 .map(|module| module.as_str().to_string())
         })
         .collect();
-    let mentions_location = python_mentions_location(content)
-        || context
-            .environment
-            .iter()
-            .any(|(name, _)| content.contains(name.as_str()));
+    let mentions_location = python_names_location(content, context);
     if *initial == LocatedDirectory::Caller && !mentions_location {
         return (Vec::new(), modules, None);
     }
@@ -4832,45 +4970,127 @@ fn exact_javascript_string_literal(value: &str) -> Option<&str> {
     None
 }
 
+/// Follows a relative specifier to the file Node loads. False when that
+/// file is missing, is not one this scanner reads, or is chosen by a
+/// `package.json`.
 fn include_remote_javascript_dependency(
     available: &HashSet<&str>,
     targets: &mut Vec<(String, SourceFileKind)>,
     source: &str,
     dependency: &str,
 ) -> bool {
-    let Some(path) = normalize_action_entrypoint_path(path_parent(source), dependency) else {
-        return false;
-    };
-    if available.contains(path.as_str()) {
-        if let Some(kind) = executable_source_kind(&path) {
-            push_unique_source_target(targets, path, kind);
-        } else if Path::new(&path).extension().is_none() {
-            push_unique_source_target(targets, path, SourceFileKind::JavaScript);
-        } else if !is_nonexecutable_data_path(&path) {
-            return false;
+    match javascript_module(available, source, dependency) {
+        Some(JavaScriptModule::File(path)) => {
+            if let Some(kind) = executable_source_kind(&path) {
+                push_unique_source_target(targets, path, kind);
+            } else if Path::new(&path).extension().is_none() {
+                push_unique_source_target(targets, path, SourceFileKind::JavaScript);
+            } else if !is_nonexecutable_data_path(&path) {
+                return false;
+            }
+            true
         }
-        return true;
+        Some(JavaScriptModule::Directory { index, described }) => {
+            let found = index.is_some();
+            if let Some(index) = index {
+                push_unique_source_target(targets, index, SourceFileKind::JavaScript);
+            }
+            found && !described
+        }
+        None => false,
     }
-    if Path::new(&path).extension().is_some() {
-        return false;
-    }
-    javascript_module_candidate(available, &path).is_some_and(|candidate| {
-        push_unique_source_target(targets, candidate, SourceFileKind::JavaScript);
-        true
-    })
 }
 
-/// The file Node loads for an extensionless module path.
-fn javascript_module_candidate(available: &HashSet<&str>, path: &str) -> Option<String> {
-    ["js", "mjs", "cjs", "ts"]
-        .into_iter()
-        .map(|extension| format!("{path}.{extension}"))
-        .chain(
-            ["js", "mjs", "cjs", "ts"]
-                .into_iter()
-                .map(|extension| format!("{path}/index.{extension}")),
+/// Follows the chunk files a bundler's runtime loads beside `source`. False
+/// when none is there, or one the source asks for by name is missing.
+fn include_javascript_chunks(
+    available: &HashSet<&str>,
+    targets: &mut Vec<(String, SourceFileKind)>,
+    source: &str,
+    chunks: &crate::audit_javascript::ChunkFiles,
+) -> bool {
+    let file = |id: &str| {
+        normalize_action_entrypoint_path(
+            path_parent(source),
+            &format!("{}{id}{}", chunks.prefix, chunks.suffix),
         )
-        .find(|candidate| available.contains(candidate.as_str()))
+    };
+    let named = chunks
+        .ids
+        .iter()
+        .all(|id| file(id).is_some_and(|path| available.contains(path.as_str())));
+    let Some(pattern) = file(DYNAMIC_VALUE) else {
+        return false;
+    };
+    let Some((prefix, suffix)) = pattern.split_once(DYNAMIC_VALUE) else {
+        return false;
+    };
+    let mut files: Vec<&str> = available
+        .iter()
+        .copied()
+        .filter(|path| {
+            path.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(suffix))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        })
+        .collect();
+    files.sort_unstable();
+    for path in &files {
+        push_unique_source_target(targets, (*path).to_string(), SourceFileKind::JavaScript);
+    }
+    named && !files.is_empty()
+}
+
+const JAVASCRIPT_EXTENSIONS: [&str; 4] = ["js", "mjs", "cjs", "ts"];
+
+/// What Node finds at a relative specifier.
+enum JavaScriptModule {
+    File(String),
+    /// A directory, by its index file. One `described` by a `package.json`
+    /// may name another file there instead.
+    Directory {
+        index: Option<String>,
+        described: bool,
+    },
+}
+
+fn javascript_module(
+    available: &HashSet<&str>,
+    source: &str,
+    specifier: &str,
+) -> Option<JavaScriptModule> {
+    let directory_only = specifier
+        .rsplit('/')
+        .next()
+        .is_some_and(|last| matches!(last, "" | "." | ".."));
+    let base = path_parent(source);
+    // The repository root has no path of its own.
+    let within =
+        |name: &str| normalize_action_entrypoint_path(base, &format!("{specifier}/{name}"));
+    if !directory_only {
+        let path = normalize_action_entrypoint_path(base, specifier)?;
+        if available.contains(path.as_str()) {
+            return Some(JavaScriptModule::File(path));
+        }
+        if Path::new(&path).extension().is_some() {
+            return None;
+        }
+        if let Some(file) = JAVASCRIPT_EXTENSIONS
+            .iter()
+            .map(|extension| format!("{path}.{extension}"))
+            .find(|candidate| available.contains(candidate.as_str()))
+        {
+            return Some(JavaScriptModule::File(file));
+        }
+    }
+    let exists = |path: &String| available.contains(path.as_str());
+    Some(JavaScriptModule::Directory {
+        index: JAVASCRIPT_EXTENSIONS
+            .iter()
+            .filter_map(|extension| within(&format!("index.{extension}")))
+            .find(exists),
+        described: within("package.json").as_ref().is_some_and(exists),
+    })
 }
 
 /// The JavaScript file `source` loads by a relative specifier.
@@ -4879,16 +5099,12 @@ fn javascript_module_path(
     source: &str,
     specifier: &str,
 ) -> Option<String> {
-    let path = normalize_action_entrypoint_path(path_parent(source), specifier)?;
-    if available.contains(path.as_str()) {
-        return (Path::new(&path).extension().is_none()
+    match javascript_module(available, source, specifier)? {
+        JavaScriptModule::File(path) => (Path::new(&path).extension().is_none()
             || executable_source_kind(&path) == Some(SourceFileKind::JavaScript))
-        .then_some(path);
+        .then_some(path),
+        JavaScriptModule::Directory { index, .. } => index,
     }
-    if Path::new(&path).extension().is_some() {
-        return None;
-    }
-    javascript_module_candidate(available, &path)
 }
 
 /// Records a call `source` makes into another of the action's JavaScript
@@ -5144,24 +5360,59 @@ fn include_remote_docker_dependency(
     matched && tree_complete
 }
 
-/// Action files a container image runs through `ENTRYPOINT`, `CMD` or
-/// `RUN`, found by mapping image paths back to what `COPY` or `ADD` put
-/// there. Each is scanned as the interpreter that runs it, whatever its
-/// name.
+/// What a container action's metadata runs in its image.
+struct ContainerEntrypoints {
+    /// Its `entrypoint`, `pre-entrypoint` and `post-entrypoint`.
+    programs: Vec<String>,
+    /// Replaces the image's `CMD`.
+    arguments: Vec<String>,
+    /// Whether every field was readable.
+    complete: bool,
+}
+
+impl ContainerEntrypoints {
+    fn of(yaml: &Value) -> Self {
+        let mut entrypoints = Self {
+            programs: Vec::new(),
+            arguments: Vec::new(),
+            complete: true,
+        };
+        let Some(runs) = yaml.get("runs").and_then(Value::as_mapping) else {
+            return entrypoints;
+        };
+        for key in ["entrypoint", "pre-entrypoint", "post-entrypoint"] {
+            match runs.get(key) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(program)) => entrypoints.programs.push(program.clone()),
+                Some(_) => entrypoints.complete = false,
+            }
+        }
+        entrypoints.arguments = runs
+            .get("args")
+            .and_then(Value::as_sequence)
+            .into_iter()
+            .flatten()
+            .map(|argument| argument.as_str().unwrap_or(DYNAMIC_VALUE).to_string())
+            .collect();
+        entrypoints
+    }
+}
+
+/// Action files a container image runs through `ENTRYPOINT`, `CMD`, `RUN`
+/// or the action's own `entrypoints`, found by mapping image paths back to
+/// what `COPY` or `ADD` put there. Each is scanned as the interpreter that
+/// runs it, whatever its name.
 fn dockerfile_located_executions(
     content: &str,
     available: &HashSet<&str>,
     action_base: &str,
+    entrypoints: &[&ContainerEntrypoints],
 ) -> Vec<LocatedExecution> {
     let mut copies: Vec<(String, String)> = Vec::new();
     let mut workdir = "/".to_string();
     let mut entrypoint: Option<Vec<String>> = None;
     let mut command: Option<Vec<String>> = None;
     let mut executions = Vec::new();
-    let scan = ShellScan {
-        depth: 0,
-        composite: false,
-    };
     for (_, line) in crate::audit_shell::join_docker_continuations(content) {
         let line = line.trim_start();
         let Some((instruction, arguments)) = line.split_once(char::is_whitespace) else {
@@ -5213,7 +5464,6 @@ fn dockerfile_located_executions(
                 }
             }
             "ENTRYPOINT" | "CMD" | "RUN" => {
-                let directory = LocatedDirectory::from_value(&copied_image_path(&copies, &workdir));
                 let words = exec_form();
                 let instruction = instruction.to_ascii_uppercase();
                 match (&words, instruction.as_str()) {
@@ -5221,39 +5471,110 @@ fn dockerfile_located_executions(
                     (Some(words), "CMD") => command = Some(words.clone()),
                     _ => {}
                 }
-                match words {
-                    Some(words) => {
-                        let words: Vec<String> = words
+                let commands = words.map_or_else(
+                    || {
+                        crate::audit_shell::script_commands(arguments, false)
+                            .commands
                             .iter()
-                            .map(|word| copied_image_word(&copies, &workdir, word))
-                            .collect();
-                        command_located_executions(&words, &directory, scan, &mut executions);
-                    }
-                    None => {
-                        for (_, shell_command) in shell_command_sequence(arguments) {
-                            let words: Vec<String> = shell_words(shell_command)
-                                .iter()
-                                .map(|word| copied_image_word(&copies, &workdir, word))
-                                .collect();
-                            command_located_executions(&words, &directory, scan, &mut executions);
-                        }
-                    }
+                            .map(|command| shell_words(&command.text))
+                            .collect()
+                    },
+                    |words| vec![words],
+                );
+                for command in &commands {
+                    image_command_executions(
+                        command,
+                        &copies,
+                        &workdir,
+                        available,
+                        action_base,
+                        &mut executions,
+                    );
                 }
             }
             _ => {}
         }
     }
-    // An exec-form `CMD` supplies the arguments of an exec-form `ENTRYPOINT`.
-    if let (Some(entrypoint), Some(command)) = (entrypoint, command) {
-        let words: Vec<String> = entrypoint
-            .iter()
-            .chain(&command)
-            .map(|word| copied_image_word(&copies, &workdir, word))
-            .collect();
-        let directory = LocatedDirectory::from_value(&copied_image_path(&copies, &workdir));
-        command_located_executions(&words, &directory, scan, &mut executions);
+    let command = command.unwrap_or_default();
+    let mut commands = Vec::new();
+    if let Some(entrypoint) = &entrypoint {
+        commands.push([entrypoint.as_slice(), &command].concat());
+    }
+    for overrides in entrypoints {
+        // The runner passes the action's `args` to each of its containers.
+        for program in &overrides.programs {
+            commands.push([std::slice::from_ref(program), &overrides.arguments].concat());
+        }
+        let program = entrypoint.as_deref().unwrap_or_default();
+        commands.push([program, &overrides.arguments].concat());
+    }
+    for command in &commands {
+        image_command_executions(
+            command,
+            &copies,
+            &workdir,
+            available,
+            action_base,
+            &mut executions,
+        );
     }
     executions
+}
+
+/// Records the action files one of the image's commands runs.
+fn image_command_executions(
+    command: &[String],
+    copies: &[(String, String)],
+    workdir: &str,
+    available: &HashSet<&str>,
+    action_base: &str,
+    executions: &mut Vec<LocatedExecution>,
+) {
+    let Some((program, arguments)) = command.split_first() else {
+        return;
+    };
+    let scan = ShellScan {
+        depth: 0,
+        composite: false,
+    };
+    let directory = LocatedDirectory::from_value(&copied_image_path(copies, workdir));
+    let arguments: Vec<String> = arguments
+        .iter()
+        .map(|word| copied_image_word(copies, workdir, word))
+        .collect();
+    // A bare name is found on the image's `PATH`.
+    for program in copied_image_files(copies, available, action_base, program)
+        .into_iter()
+        .chain([copied_image_word(copies, workdir, program)])
+    {
+        let words = [std::slice::from_ref(&program), &arguments].concat();
+        command_located_executions(&words, &directory, scan, executions);
+    }
+}
+
+/// The action files copies place under a bare program name, wherever they
+/// put them.
+fn copied_image_files(
+    copies: &[(String, String)],
+    available: &HashSet<&str>,
+    action_base: &str,
+    name: &str,
+) -> Vec<String> {
+    if name.is_empty() || name.contains('/') {
+        return Vec::new();
+    }
+    copies
+        .iter()
+        .flat_map(|(image, source)| {
+            let itself = (image.rsplit('/').next() == Some(name)).then(|| source.clone());
+            [itself, Some(format!("{source}/{name}"))]
+        })
+        .flatten()
+        .filter(|file| {
+            resolve_located_path(file, "", action_base)
+                .is_some_and(|path| available.contains(path.as_str()))
+        })
+        .collect()
 }
 
 /// `path` in the image, resolved against the working directory.
