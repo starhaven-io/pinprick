@@ -46,7 +46,7 @@ colored = "3"
 toml = "1"
 semver = "1"
 sha2 = "0.11"
-minisign-verify = "0.3.0"
+minisign-verify = "0.3.2"
 oxc_allocator = "0.163"
 oxc_ast = "0.163"
 oxc_parser = { version = "0.163", default-features = false }
@@ -67,6 +67,11 @@ minisign = "0.11.0"
 predicates = "3"
 tempfile = "3"
 wiremock = "0.6"
+
+# Unoptimized, each SLH-DSA signature in the tests takes about three seconds.
+[profile.dev.package]
+minisign.opt-level = 3
+sha2.opt-level = 3
 
 [profile.release]
 lto = true

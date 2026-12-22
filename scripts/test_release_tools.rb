@@ -50,13 +50,60 @@ class ReleaseToolsTests < ToolingTest
       printf deployed > invocation
     STUB
     @root.join('package.json').write(JSON.generate(scripts: { predeploy: 'exit 97', deploy: 'exit 98', postdeploy: 'exit 99' }))
-    signed = @root.join('dist/client/catalog.json.minisig')
+    signed = @root.join('dist/client/catalog.json.minisig2')
     signed.dirname.mkpath
     signed.write("signed fixture bytes\n")
     result = shell(workflow_step('deploy-site.yml', 'Deploy signed site to Cloudflare Workers'), cwd: @root, env: { 'CLOUDFLARE_API_TOKEN' => 'fixture-token' })
     assert_success result
     assert_equal 'deployed', @root.join('invocation').read
     assert_equal "signed fixture bytes\n", signed.binread
+  end
+
+  def test_catalog_signing_requires_an_slh_dsa_key
+    executable(@root.join('bin/minisign'), <<~'STUB')
+      #!/bin/sh
+      set -eu
+      while getopts 'SVs:m:x:t:p:' option; do
+        case "$option" in
+          s) secret="$OPTARG" ;;
+          m) message="$OPTARG" ;;
+          x) signature="$OPTARG" ;;
+          t) comment="$OPTARG" ;;
+          p) public="$OPTARG" ;;
+          *) action="$option" ;;
+        esac
+      done
+      if [ "$action" = S ]; then
+        [ "$(cat "$secret")" = fixture-key ]
+        { printf '%s\n' "$comment"; cat "$message"; } > "$signature"
+      else
+        [ "$public" = catalog-minisign.pub ]
+        tail -n +2 "$signature" | cmp - "$message"
+      fi
+    STUB
+    source, generated = %w[audited-actions site/dist/client/audited-actions].map { |directory| @root.join(directory, 'owner/repo/sub.json') }
+    [source, generated].each do |file|
+      file.dirname.mkpath
+      file.write("[]\n")
+    end
+    sign = lambda do |public_key|
+      @root.join('catalog-minisign.pub').write("untrusted comment: fixture\n#{public_key}\n")
+      shell(workflow_step('deploy-site.yml', 'Verify generated catalog is canonical and sign it'), cwd: @root,
+            env: { 'CATALOG_SIGNING_KEY' => 'fixture-key', 'RUNNER_TEMP' => @root.to_s, 'PATH' => "#{@root.join('bin')}:#{ENV.fetch('PATH')}" })
+    end
+    result = sign.call('RWRfixture')
+    assert_equal 1, result.returncode
+    assert_includes result.stdout, 'catalog-minisign.pub must be an SLH-DSA key'
+    assert_equal [generated], generated.dirname.children
+    assert_success sign.call('U0yfixture')
+    signature = generated.sub_ext('.json.minisig2')
+    assert_equal [generated, signature], generated.dirname.children.sort
+    assert_match(%r{\Atimestamp:\d+\taction:owner/repo/sub\n\[\]\n\z}, signature.read)
+    refute_path_exists @root.join('catalog.key')
+    generated.write("[{}]\n")
+    result = sign.call('U0yfixture')
+    assert_equal 1, result.returncode
+    assert_includes result.stdout, 'Generated catalog differs from canonical source'
   end
 
   def test_breaking_changes_survive_internal_filter_and_sections_keep_order

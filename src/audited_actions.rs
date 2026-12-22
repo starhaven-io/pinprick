@@ -45,7 +45,7 @@ fn catalog_freshness(signed_at: u64, now: u64) -> CatalogFreshness {
     }
 }
 
-/// Minisign public key for the remote catalog, committed at the repo root and
+/// SLH-DSA public key for the remote catalog, committed at the repo root and
 /// embedded at compile time. The remote layer is fail-closed: without a valid
 /// key in the build (or a valid signature on the fetched catalog), remote
 /// entries are never honored — a compromised CDN must not be able to mark
@@ -123,7 +123,7 @@ impl AuditedActions {
         let catalog_key = parse_catalog_key(CATALOG_PUBKEY_FILE);
         if fetch_remote && catalog_key.is_none() {
             eprintln!(
-                "warning: remote audited-actions catalog disabled — this build carries no catalog public key"
+                "warning: remote audited-actions catalog disabled — this build carries no SLH-DSA catalog public key"
             );
         }
         Self {
@@ -289,12 +289,12 @@ impl AuditedActions {
             }
         };
 
-        // The signature is served next to the catalog file (minisign's `.minisig`
-        // convention). A catalog without a valid signature is not honored — a
+        // The signature is served next to the catalog file (minisign's `.minisig2`
+        // convention for SLH-DSA). A catalog without a valid signature is not honored — a
         // 404 on the catalog itself above is a normal miss, but a present
         // catalog with a missing or bad signature is worth a warning: it means
         // either serving infra is misconfigured or someone tampered with it.
-        let sig_bytes = match self.fetch_url(&format!("{url}.minisig")).await {
+        let sig_bytes = match self.fetch_url(&format!("{url}.minisig2")).await {
             Ok(Some(b)) => b,
             Ok(None) => {
                 eprintln!(
@@ -392,22 +392,28 @@ impl AuditedActions {
 }
 
 /// Parse the embedded `.pub` file into a verification key. Comment lines (and
-/// the placeholder file, which is all comments) yield `None`.
+/// the placeholder file, which is all comments) yield `None`, as does a key for
+/// any algorithm but SLH-DSA: minisign-verify also takes Ed25519 keys, and the
+/// key alone decides which kind of signature is accepted.
 fn parse_catalog_key(content: &str) -> Option<PublicKey> {
     let line = content
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty() && !l.starts_with("untrusted comment:"))?;
+    // The key starts with its algorithm, `SL`, then a random key ID. In base64
+    // that is `U0` and one of `w` to `z`.
+    if !matches!(line.as_bytes(), [b'U', b'0', b'w'..=b'z', ..]) {
+        return None;
+    }
     PublicKey::from_base64(line).ok()
 }
 
 /// Verify `sig_text` over `data`. On success, returns the signature's trusted
-/// comment — which is authenticated: minisign's global signature covers the
-/// signature bytes plus the trusted comment, and `verify` checks it.
+/// comment — which is authenticated: an SLH-DSA signature covers the hash of
+/// `data` plus the trusted comment.
 ///
-/// `allow_legacy` is `false`: the project controls the only signer (the
-/// deploy pipeline signs prehashed — enforced with `minisign -SH`), so
-/// legacy non-prehashed signatures are refused outright.
+/// `parse_catalog_key` yields only SLH-DSA keys, and `verify` refuses an
+/// Ed25519 signature for one. `allow_legacy` concerns Ed25519 alone.
 fn verify_catalog_signature(key: &PublicKey, data: &[u8], sig_text: &str) -> Option<String> {
     let sig = Signature::decode(sig_text).ok()?;
     key.verify(data, &sig, false).ok()?;
@@ -890,8 +896,8 @@ mod tests {
 
     #[test]
     fn embedded_pubkey_parses() {
-        // The committed catalog key must parse, or every release silently
-        // ships with the remote layer disabled.
+        // The committed catalog key must be an SLH-DSA key that parses, or
+        // every release silently ships with the remote layer disabled.
         assert!(parse_catalog_key(CATALOG_PUBKEY_FILE).is_some());
     }
 
@@ -904,14 +910,30 @@ mod tests {
     }
 
     #[test]
-    fn real_pubkey_parses() {
-        // The production catalog key in the format minisign writes —
-        // exercises comment-stripping on a literal, independent of the
-        // embedded file. (The minisign-verify docs key would also do, but
-        // its base64 trips the typos linter.)
-        let file = "untrusted comment: minisign public key\n\
-                    RWRwyp1ae8MrgHSws68tQDd94KGWt1cqdTYZOEcIcPh+cQo9rWJIgC0x\n";
-        assert!(parse_catalog_key(file).is_some());
+    fn slh_dsa_pubkey_parses() {
+        // minisign's own release key in the format minisign writes. This tests
+        // comment-stripping on a literal, independent of the embedded file.
+        // The third character also holds the first two bits of the key ID.
+        for c in ['w', 'x', 'y', 'z'] {
+            let file = format!(
+                "untrusted comment: minisign2 public key\n\
+                 U0{c}dTozIP3s57PgrY/1q9ZDA1h28+6Yg2Omth5KCXI18cSA/YcLZe3ks\n"
+            );
+            assert!(parse_catalog_key(&file).is_some(), "{file}");
+        }
+    }
+
+    #[test]
+    fn ed25519_pubkey_yields_no_key() {
+        // The catalog key that SLH-DSA replaced, under both algorithm
+        // identifiers that minisign-verify takes for Ed25519.
+        for line in [
+            "RWRwyp1ae8MrgHSws68tQDd94KGWt1cqdTYZOEcIcPh+cQo9rWJIgC0x",
+            "RURwyp1ae8MrgHSws68tQDd94KGWt1cqdTYZOEcIcPh+cQo9rWJIgC0x",
+        ] {
+            assert!(PublicKey::from_base64(line).is_ok(), "{line}");
+            assert!(parse_catalog_key(line).is_none(), "{line}");
+        }
     }
 
     mod remote {
@@ -920,24 +942,30 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        fn generate_key_pair(algorithm: minisign::KeyAlgorithm) -> minisign::KeyPair {
+            minisign::KeyPair::generate_unencrypted_keypair(algorithm).unwrap()
+        }
+
+        fn sign_with(sk: &minisign::SecretKey, data: &[u8], trusted: &str) -> String {
+            minisign::sign(None, sk, std::io::Cursor::new(data), Some(trusted), None)
+                .unwrap()
+                .to_string()
+        }
+
         /// Ephemeral signing identity for tests: the verification key (as
         /// parsed from a real `.pub` rendering) and a signer closure.
         fn test_identity() -> (PublicKey, impl Fn(&[u8], &str) -> String) {
-            let minisign::KeyPair { pk, sk } =
-                minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
-                    .unwrap();
-            let verify_key = parse_catalog_key(&pk.to_box().unwrap().to_string())
-                .expect("generated public key must parse");
+            let (key, sign) = test_identity_with_trusted_comment();
             let signer = move |data: &[u8], action_key: &str| {
-                let trusted = format!("timestamp:{}\taction:{action_key}", now_epoch());
-                minisign::sign(None, &sk, std::io::Cursor::new(data), Some(&trusted), None)
-                    .unwrap()
-                    .to_string()
+                sign(
+                    data,
+                    &format!("timestamp:{}\taction:{action_key}", now_epoch()),
+                )
             };
-            (verify_key, signer)
+            (key, signer)
         }
 
-        /// Mount a catalog body and its signature at `{key}.json[.minisig]`.
+        /// Mount a catalog body and its signature at `{key}.json[.minisig2]`.
         async fn mount_signed(server: &MockServer, action_key: &str, body: &str, sig: &str) {
             Mock::given(method("GET"))
                 .and(path(format!("/{action_key}.json")))
@@ -947,7 +975,7 @@ mod tests {
                 .mount(server)
                 .await;
             Mock::given(method("GET"))
-                .and(path(format!("/{action_key}.json.minisig")))
+                .and(path(format!("/{action_key}.json.minisig2")))
                 .respond_with(ResponseTemplate::new(200).set_body_string(sig.to_string()))
                 .mount(server)
                 .await;
@@ -972,16 +1000,10 @@ mod tests {
         /// Like `test_identity`, but the signer takes an explicit trusted
         /// comment — for forging old or odd `timestamp:` tokens.
         fn test_identity_with_trusted_comment() -> (PublicKey, impl Fn(&[u8], &str) -> String) {
-            let minisign::KeyPair { pk, sk } =
-                minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
-                    .unwrap();
+            let minisign::KeyPair { pk, sk } = generate_key_pair(minisign::KeyAlgorithm::SlhDsa);
             let verify_key = parse_catalog_key(&pk.to_box().unwrap().to_string())
                 .expect("generated public key must parse");
-            let signer = move |data: &[u8], trusted: &str| {
-                minisign::sign(None, &sk, std::io::Cursor::new(data), Some(trusted), None)
-                    .unwrap()
-                    .to_string()
-            };
+            let signer = move |data: &[u8], trusted: &str| sign_with(&sk, data, trusted);
             (verify_key, signer)
         }
 
@@ -1290,12 +1312,69 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
                 .mount(&server)
                 .await;
-            // No .minisig mock → 404 on the signature.
+            // No .minisig2 mock → 404 on the signature.
 
             let mut aa = AuditedActions::new(true);
             aa.catalog_key = Some(key);
             aa.remote_url = server.uri();
             assert!(aa.fetch_remote_list("actions/unsigned").await.is_none());
+        }
+
+        #[tokio::test]
+        async fn fetch_remote_list_never_requests_minisig() {
+            // `.minisig` is where minisign puts Ed25519 signatures. Even a
+            // valid SLH-DSA signature there is not looked up.
+            let (key, sign) = test_identity();
+            let body = catalog_body(&[(SHA_A, "v1")]);
+            let sig = sign(body.as_bytes(), "actions/legacy");
+
+            let server = MockServer::start().await;
+            for (suffix, content) in [("", body), (".minisig", sig)] {
+                Mock::given(method("GET"))
+                    .and(path(format!("/actions/legacy.json{suffix}")))
+                    .respond_with(ResponseTemplate::new(200).set_body_string(content))
+                    .mount(&server)
+                    .await;
+            }
+
+            let mut aa = AuditedActions::new(true);
+            aa.catalog_key = Some(key);
+            aa.remote_url = server.uri();
+            assert!(aa.fetch_remote_list("actions/legacy").await.is_none());
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests.iter().map(|r| r.url.path()).collect::<Vec<_>>(),
+                ["/actions/legacy.json", "/actions/legacy.json.minisig2"]
+            );
+        }
+
+        #[tokio::test]
+        async fn fetch_remote_list_ed25519_signature_is_none() {
+            // The SLH-DSA key borrows the Ed25519 signer's key ID, so the
+            // algorithm is what tells the two apart.
+            let ed25519 = generate_key_pair(minisign::KeyAlgorithm::Ed25519);
+            let mut key = generate_key_pair(minisign::KeyAlgorithm::SlhDsa)
+                .pk
+                .to_bytes();
+            key[2..10].copy_from_slice(ed25519.pk.keynum());
+            let key = minisign::PublicKey::from_bytes(&key).unwrap().to_base64();
+            let key = parse_catalog_key(&key).unwrap();
+
+            let body = catalog_body(&[(SHA_A, "v1")]);
+            let trusted = format!("timestamp:{}\taction:actions/ed25519", now_epoch());
+            let sig = sign_with(&ed25519.sk, body.as_bytes(), &trusted);
+            assert!(matches!(
+                key.verify(body.as_bytes(), &Signature::decode(&sig).unwrap(), true),
+                Err(minisign_verify::Error::UnexpectedAlgorithm)
+            ));
+
+            let server = MockServer::start().await;
+            mount_signed(&server, "actions/ed25519", &body, &sig).await;
+
+            let mut aa = AuditedActions::new(true);
+            aa.catalog_key = Some(key);
+            aa.remote_url = server.uri();
+            assert!(aa.fetch_remote_list("actions/ed25519").await.is_none());
         }
 
         #[tokio::test]

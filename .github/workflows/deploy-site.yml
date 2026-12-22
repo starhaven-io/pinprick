@@ -76,16 +76,30 @@ jobs:
         with:
           name: unsigned-site
           path: site/dist
+      # Ubuntu's minisign package is older than 2.0 and cannot make SLH-DSA signatures.
       - name: Install minisign
+        env:
+          MINISIGN_SHA256: "a6e6f0eb5affcd13b730fcd04acc0537c9260ef03eee0b510af2c35255c4273d"
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq minisign
+          archive="${RUNNER_TEMP}/minisign.tar.gz"
+          curl --fail --location --proto '=https' --proto-redir '=https' \
+            --output "${archive}" \
+            "https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-linux.tar.gz"
+          echo "${MINISIGN_SHA256}  ${archive}" | sha256sum --check --strict
+          tar --extract --gzip --file "${archive}" --directory "${RUNNER_TEMP}" --strip-components 2 \
+            minisign-linux/x86_64/minisign
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
       - name: Verify generated catalog is canonical and sign it
         env:
           CATALOG_SIGNING_KEY: ${{ secrets.CATALOG_SIGNING_KEY }}
         run: |
           if [[ -z "${CATALOG_SIGNING_KEY}" ]]; then
             echo "::error::CATALOG_SIGNING_KEY is required"
+            exit 1
+          fi
+          # minisign also signs and verifies with Ed25519 keys, which pinprick rejects.
+          if ! grep -Eq '^U0[wxyz]' catalog-minisign.pub; then
+            echo "::error::catalog-minisign.pub must be an SLH-DSA key"
             exit 1
           fi
           while IFS= read -r -d '' source; do
@@ -111,10 +125,10 @@ jobs:
             relative="${file#site/dist/client/audited-actions/}"
             action="${relative%.json}"
             printf -v trusted_comment 'timestamp:%s\taction:%s' "$(date +%s)" "${action}"
-            minisign -SH -s "${KEYFILE}" -m "${file}" -x "${file}.minisig" -t "${trusted_comment}"
-            minisign -Vm "${file}" -x "${file}.minisig" -p catalog-minisign.pub
+            minisign -S -s "${KEYFILE}" -m "${file}" -x "${file}.minisig2" -t "${trusted_comment}"
+            minisign -Vm "${file}" -x "${file}.minisig2" -p catalog-minisign.pub
           done < <(find site/dist/client/audited-actions -type f -name '*.json' -print0)
-          test -n "$(find site/dist/client/audited-actions -name '*.json.minisig' -print -quit)"
+          test -n "$(find site/dist/client/audited-actions -name '*.json.minisig2' -print -quit)"
       - name: Upload signed site
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
