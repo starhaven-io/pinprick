@@ -245,6 +245,35 @@ pub(crate) struct BuiltinUse {
     /// Members it may replace on built-in modules, as `module:member` with
     /// the root of the module's name; `module:*` is any member.
     pub(crate) patched: Vec<String>,
+    pub(crate) loads: ModuleLoads,
+}
+
+/// The files a source loads beside itself. The default, for a source that
+/// cannot be read, is incomplete.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ModuleLoads {
+    /// Relative specifiers, as written.
+    pub(crate) specifiers: Vec<String>,
+    pub(crate) chunks: Vec<ChunkFiles>,
+    /// Literal code it evaluates, which may load more.
+    pub(crate) evaluated: Vec<String>,
+    /// Whether every load names a package, one of `specifiers` or one of
+    /// `chunks`.
+    pub(crate) complete: bool,
+}
+
+/// The files a bundler's runtime loads by chunk ID: `prefix`, the ID, then
+/// `suffix`. `ids` are the ones the source asks for by name.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ChunkFiles {
+    pub(crate) prefix: String,
+    pub(crate) suffix: String,
+    pub(crate) ids: Vec<String>,
+}
+
+/// Whether a specifier names a file relative to the one that loads it.
+pub(crate) fn is_relative_specifier(specifier: &str) -> bool {
+    matches!(specifier, "." | "..") || specifier.starts_with("./") || specifier.starts_with("../")
 }
 
 /// See `BuiltinUse`. Code that cannot be read replaces the loader.
@@ -324,6 +353,7 @@ fn parsed_builtin_use(path: &str, code: &str) -> BuiltinUse {
         builtin_use.patched.push("assert:*".to_string());
     }
     builtin_use.patched.sort_unstable();
+    builtin_use.loads = guard.module_loads();
     builtin_use
 }
 
@@ -698,8 +728,23 @@ impl<'s, 'a> LoaderGuard<'s, 'a> {
             && self.bound_value(symbol).is_some_and(|value| {
                 matches!(inner(value), Expression::CallExpression(call)
                     if self.loads(call, depth + 1)
-                        && self.specifier(call).is_some_and(|specifier| matches!(specifier, "module" | "node:module")))
+                        && self.specifier(call).is_some_and(|specifier| matches!(specifier, "module" | "node:module"))
+                        || self.bundled(call) && self.makes_loaders(symbol))
             })
+    }
+
+    /// A call for a bundled module, whose entry may be in another chunk.
+    fn bundled(&self, call: &CallExpression) -> bool {
+        matches!(call.callee.get_inner_expression(), Expression::Identifier(callee)
+            if BUNDLER_REQUIRES.contains(&callee.name.as_str()) && self.symbol(callee).is_some())
+    }
+
+    /// Whether a variable's `createRequire` is read, which only the `module`
+    /// built-in has.
+    fn makes_loaders(&self, symbol: SymbolId) -> bool {
+        self.scoping
+            .get_resolved_references(symbol)
+            .any(|reference| self.read_property(reference.node_id()) == Some("createRequire"))
     }
 
     /// A variable holding a loader `createRequire` returned.
@@ -726,6 +771,195 @@ impl<'s, 'a> LoaderGuard<'s, 'a> {
             }
             _ => false,
         }
+    }
+
+    /// Every module the source loads: static imports and re-exports,
+    /// `import()`, and calls to anything named `require` or that `loads`
+    /// accepts. A bundler's own numeric module IDs are not files.
+    fn module_loads(&self) -> ModuleLoads {
+        let mut loads = ModuleLoads {
+            complete: true,
+            ..ModuleLoads::default()
+        };
+        for node in self.nodes.iter() {
+            let argument = match node.kind() {
+                AstKind::ImportDeclaration(import) if !import.import_kind.is_type() => {
+                    loads.add(import.source.value.as_str());
+                    continue;
+                }
+                AstKind::ExportFromDeclaration(export) => {
+                    loads.add(export.source.value.as_str());
+                    continue;
+                }
+                AstKind::ExportAllDeclaration(export) => {
+                    loads.add(export.source.value.as_str());
+                    continue;
+                }
+                AstKind::TSExternalModuleReference(reference) => {
+                    loads.add(reference.expression.value.as_str());
+                    continue;
+                }
+                AstKind::ImportExpression(import) => Some(&import.source),
+                AstKind::NewExpression(call) => {
+                    loads.evaluate(self.global_name(&call.callee), &call.arguments);
+                    continue;
+                }
+                AstKind::CallExpression(call)
+                    if self.loads(call, 0) || named_require(&call.callee) =>
+                {
+                    match call.arguments.first() {
+                        Some(argument) => argument.as_expression(),
+                        None => continue,
+                    }
+                }
+                AstKind::CallExpression(call) => {
+                    loads.evaluate(self.global_name(&call.callee), &call.arguments);
+                    continue;
+                }
+                _ => continue,
+            };
+            let argument = argument.map(inner);
+            if matches!(argument, Some(Expression::NumericLiteral(_))) {
+                continue;
+            }
+            if let Some(passed) = argument.and_then(|argument| self.passed_literals(argument)) {
+                for specifier in passed {
+                    loads.add(Some(specifier));
+                }
+                continue;
+            }
+            match argument.and_then(|argument| self.chunk_files(argument)) {
+                Some(chunks) if !loads.chunks.contains(&chunks) => loads.chunks.push(chunks),
+                Some(_) => {}
+                None => loads.add(argument.and_then(literal_text)),
+            }
+        }
+        loads
+    }
+
+    /// The literal text every call of a declared function passes as the
+    /// parameter an expression names, when the function is not exported, is
+    /// only ever called by name and never assigns the parameter.
+    fn passed_literals(&self, argument: &'a Expression<'a>) -> Option<Vec<&'a str>> {
+        let Expression::Identifier(argument) = argument else {
+            return None;
+        };
+        let parameter = self.symbol(argument)?;
+        let declaration = self.scoping.symbol_declaration(parameter);
+        if !matches!(self.nodes.kind(declaration), AstKind::FormalParameter(_))
+            || self
+                .scoping
+                .get_resolved_references(parameter)
+                .any(|reference| reference.is_write())
+        {
+            return None;
+        }
+        let enclosing = self.enclosing_function(declaration)?;
+        let AstKind::Function(function) = self.nodes.kind(enclosing) else {
+            return None;
+        };
+        if !matches!(
+            self.nodes.parent_kind(enclosing),
+            AstKind::Program(_) | AstKind::FunctionBody(_) | AstKind::BlockStatement(_)
+        ) {
+            return None;
+        }
+        let position = function.params.items.iter().position(|item| {
+            matches!(&item.pattern, BindingPattern::BindingIdentifier(binding)
+                if binding.symbol_id.get() == Some(parameter) && item.initializer.is_none())
+        })?;
+        let name = function.id.as_ref()?.symbol_id.get()?;
+        if !function.is_declaration() || !self.scoping.symbol_redeclarations(name).is_empty() {
+            return None;
+        }
+        self.scoping
+            .get_resolved_references(name)
+            .map(
+                |reference| match self.nodes.parent_kind(reference.node_id()) {
+                    AstKind::CallExpression(call)
+                        if call.callee.span() == self.span(reference.node_id())
+                            && !call.arguments.iter().any(Argument::is_spread) =>
+                    {
+                        literal_text(call.arguments.get(position)?.as_expression()?)
+                    }
+                    _ => None,
+                },
+            )
+            .collect::<Option<Vec<_>>>()
+            .filter(|passed| !passed.is_empty())
+    }
+
+    /// The name of a global a callee is.
+    fn global_name(&self, callee: &'a Expression<'a>) -> Option<&'a str> {
+        match inner(callee) {
+            Expression::Identifier(identifier) if self.symbol(identifier).is_none() => {
+                Some(identifier.name.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// The files a bundler's chunk loader reads:
+    /// `require("./" + runtime.u(id))`, where `runtime.u` is assigned once,
+    /// a function that only joins its parameter to literal text.
+    fn chunk_files(&self, specifier: &'a Expression<'a>) -> Option<ChunkFiles> {
+        let Expression::BinaryExpression(joined) = specifier else {
+            return None;
+        };
+        let directory = literal_text(&joined.left).filter(|text| is_relative_specifier(text))?;
+        let Expression::CallExpression(call) = inner(&joined.right) else {
+            return None;
+        };
+        let (runtime, name) = expression_property(inner(&call.callee))?;
+        let Expression::Identifier(runtime) = inner(runtime) else {
+            return None;
+        };
+        let runtime = self.symbol(runtime)?;
+        if joined.operator != BinaryOperator::Addition || call.arguments.len() != 1 {
+            return None;
+        }
+        let owned = |object: &'a Expression<'a>| {
+            matches!(inner(object), Expression::Identifier(object)
+                if self.symbol(object) == Some(runtime))
+        };
+        let mut file_name = None;
+        let mut ids = Vec::new();
+        for node in self.nodes.iter() {
+            match node.kind() {
+                AstKind::AssignmentExpression(assignment) => {
+                    if let Some((object, property)) = expression_target(&assignment.left)
+                        && owned(object)
+                        && property.is_none_or(|property| property == name)
+                        && file_name
+                            .replace(chunk_file_name(&assignment.right)?)
+                            .is_some()
+                    {
+                        return None;
+                    }
+                }
+                // `runtime.e` is the bundlers' name for loading a chunk.
+                AstKind::CallExpression(call) => {
+                    if let Some((object, "e")) = expression_property(inner(&call.callee))
+                        && owned(object)
+                        && let Some(id) = call.arguments.first().and_then(Argument::as_expression)
+                        && let Some(id) = match inner(id) {
+                            Expression::NumericLiteral(id) => numeric_name(id),
+                            id => literal_text(id),
+                        }
+                        && !ids.iter().any(|known| known == id)
+                    {
+                        ids.push(id.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (prefix, suffix) = file_name?;
+        Some(ChunkFiles {
+            prefix: format!("{directory}{prefix}"),
+            suffix,
+            ids,
+        })
     }
 
     /// The built-in module a table entry is: a function whose only
@@ -2441,7 +2675,7 @@ type ExportValues<'a> = (Vec<ExportValue<'a>>, Vec<(&'a str, ModuleExport)>);
 
 /// A specifier that loads one of the action's own files.
 fn relative_specifier(specifier: &str) -> Option<&str> {
-    (specifier.starts_with("./") || specifier.starts_with("../")).then_some(specifier)
+    is_relative_specifier(specifier).then_some(specifier)
 }
 
 /// The relative specifier a dynamic `import` loads.
@@ -3702,6 +3936,94 @@ fn expression_property<'a>(
         Expression::PrivateFieldExpression(member) => {
             Some((&member.object, member.field.name.as_str()))
         }
+        _ => None,
+    }
+}
+
+impl ModuleLoads {
+    /// Records a load by its specifier, or an unknown one.
+    fn add(&mut self, specifier: Option<&str>) {
+        match specifier {
+            Some(specifier) if is_relative_specifier(specifier) => {
+                if !self.specifiers.iter().any(|known| known == specifier) {
+                    self.specifiers.push(specifier.to_string());
+                }
+            }
+            Some(_) => {}
+            None => self.complete = false,
+        }
+    }
+
+    /// Records the literal code a call to a global runs from its arguments.
+    fn evaluate(&mut self, name: Option<&str>, arguments: &[Argument]) {
+        let code = match name {
+            Some("eval" | "setTimeout" | "setInterval") => arguments.first(),
+            Some("Function") => arguments.last(),
+            _ => None,
+        };
+        if let Some(code) = code
+            .and_then(Argument::as_expression)
+            .and_then(literal_text)
+        {
+            self.evaluated.push(code.to_string());
+        }
+    }
+}
+
+/// Whether a callee is spelled `require`, whatever object or scope it comes
+/// from: a loader handed to a function keeps its name.
+fn named_require(callee: &Expression) -> bool {
+    match callee.get_inner_expression() {
+        Expression::Identifier(identifier) => identifier.name.as_str() == "require",
+        Expression::StaticMemberExpression(member) => member.property.name.as_str() == "require",
+        _ => false,
+    }
+}
+
+/// The text before and after the parameter in what a bundler's file name
+/// function returns, such as `"" + id + ".index.js"`.
+fn chunk_file_name(function: &Expression) -> Option<(String, String)> {
+    let (parameters, returned) = match function.get_inner_expression() {
+        Expression::ArrowFunctionExpression(arrow) => (
+            &arrow.params,
+            match arrow.body.as_expression() {
+                Some(expression) => expression,
+                None => only_returned(arrow.body.as_function_body()?)?,
+            },
+        ),
+        Expression::FunctionExpression(function) => {
+            (&function.params, only_returned(function.body.as_ref()?)?)
+        }
+        _ => return None,
+    };
+    let [parameter] = parameters.items.as_slice() else {
+        return None;
+    };
+    let BindingPattern::BindingIdentifier(parameter) = &parameter.pattern else {
+        return None;
+    };
+    let mut text = [String::new(), String::new()];
+    let mut parameters = 0;
+    let mut pending = vec![returned];
+    while let Some(part) = pending.pop() {
+        match part.get_inner_expression() {
+            Expression::BinaryExpression(joined) if joined.operator == BinaryOperator::Addition => {
+                pending.extend([&joined.right, &joined.left]);
+            }
+            Expression::Identifier(identifier) if identifier.name == parameter.name => {
+                parameters += 1;
+            }
+            part => text.get_mut(parameters)?.push_str(literal_text(part)?),
+        }
+    }
+    let [prefix, suffix] = text;
+    (parameters == 1).then_some((prefix, suffix))
+}
+
+/// What a function returns when that is all it does.
+fn only_returned<'a>(body: &'a FunctionBody<'a>) -> Option<&'a Expression<'a>> {
+    match body.statements.as_slice() {
+        [Statement::ReturnStatement(statement)] => statement.argument.as_ref(),
         _ => None,
     }
 }
@@ -9278,6 +9600,9 @@ impl<'s, 'a> Analysis<'s, 'a> {
             // through a helper whose argument binding is not proven.
             executions.push(LocatedExecution::unresolved(SourceFileKind::JavaScript));
         }
+        if self.extends_search_path() {
+            executions.push(LocatedExecution::unresolved(SourceFileKind::Shell));
+        }
         for node in self.nodes.iter() {
             let (span, callee, arguments, constructor) = match node.kind() {
                 AstKind::CallExpression(call) => (call.span, &call.callee, &call.arguments, false),
@@ -9343,6 +9668,58 @@ impl<'s, 'a> Analysis<'s, 'a> {
             self.record_execution(name, arguments, default_directory, &mut executions);
         }
         executions
+    }
+
+    /// Whether a known location is added to the search path, so that a bare
+    /// command name may later run one of its files. Values that are only
+    /// derived from a location do not count: `@actions/tool-cache` adds the
+    /// directories it downloads to.
+    fn extends_search_path(&self) -> bool {
+        self.nodes.iter().any(|node| {
+            let added = match node.kind() {
+                AstKind::CallExpression(call) if !self.windows_only(call.span) => {
+                    let argument =
+                        |index: usize| call.arguments.get(index).and_then(Argument::as_expression);
+                    match self.callee_name(&call.callee) {
+                        Some((_, "addPath")) => argument(0),
+                        Some((
+                            _,
+                            "appendFile" | "appendFileSync" | "writeFile" | "writeFileSync",
+                        )) if argument(0)
+                            .map(inner)
+                            .and_then(expression_property)
+                            .is_some_and(|(object, name)| {
+                                name == "GITHUB_PATH" && self.environment_object(object)
+                            }) =>
+                        {
+                            argument(1)
+                        }
+                        _ => None,
+                    }
+                }
+                AstKind::AssignmentExpression(assignment)
+                    if !self.windows_only(assignment.span)
+                        && assignment
+                            .left
+                            .as_member_expression()
+                            .is_some_and(|member| {
+                                member
+                                    .static_property_name()
+                                    .is_some_and(|name| name.as_str() == Some("PATH"))
+                                    && self.environment_object(member.object())
+                            }) =>
+                {
+                    Some(&assignment.right)
+                }
+                _ => None,
+            };
+            added.is_some_and(|added| {
+                let value = self.evaluate(added, 0);
+                [SELF_LOCATION, ACTION_LOCATION]
+                    .iter()
+                    .any(|location| value.contains(location))
+            })
+        })
     }
 
     fn copy_callee(&self, callee: &'a Expression<'a>) -> bool {
