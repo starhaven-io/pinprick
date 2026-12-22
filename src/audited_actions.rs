@@ -924,7 +924,8 @@ mod tests {
         /// parsed from a real `.pub` rendering) and a signer closure.
         fn test_identity() -> (PublicKey, impl Fn(&[u8], &str) -> String) {
             let minisign::KeyPair { pk, sk } =
-                minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+                minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+                    .unwrap();
             let verify_key = parse_catalog_key(&pk.to_box().unwrap().to_string())
                 .expect("generated public key must parse");
             let signer = move |data: &[u8], action_key: &str| {
@@ -972,7 +973,8 @@ mod tests {
         /// comment — for forging old or odd `timestamp:` tokens.
         fn test_identity_with_trusted_comment() -> (PublicKey, impl Fn(&[u8], &str) -> String) {
             let minisign::KeyPair { pk, sk } =
-                minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+                minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+                    .unwrap();
             let verify_key = parse_catalog_key(&pk.to_box().unwrap().to_string())
                 .expect("generated public key must parse");
             let signer = move |data: &[u8], trusted: &str| {
