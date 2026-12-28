@@ -1,4 +1,7 @@
 [
+  { "sha": "34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b", "tag": "v1.353.0", "rules_version": 13 },
+  { "sha": "c04864c8440636611d91260c6d4f607989d5d39e", "tag": "v1.351.0", "rules_version": 13 },
+  { "sha": "f884dc15baee04711bdc8ba045734660bee089a8", "tag": "v1.350.0", "rules_version": 13 },
   { "sha": "d04e0ade5751d863a3a446549819cebffb0a6973", "tag": "v1.349.0", "rules_version": 13 },
   { "sha": "7eaac3fe3108dfb746bef3a3c1a21344d57923c7", "tag": "v1.348.0", "rules_version": 13 },
   { "sha": "dded702b094698505298fa97dd589e6cd7f0db38", "tag": "v1.347.0", "rules_version": 13 },
