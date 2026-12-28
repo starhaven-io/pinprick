@@ -3,5 +3,10 @@
   { "sha": "508db95dd578ae2727ebd6217d5ba78e4fbda05d", "tag": "v4.2.1", "rules_version": 13 },
   { "sha": "f7c74d28b9d84cb8768d0b8ca14a4bac6ef463e6", "tag": "v4.2.0", "rules_version": 13 },
   { "sha": "a1948c3f048ba23858d222213b7c278aabede763", "tag": "v4.1.1", "rules_version": 13 },
-  { "sha": "e59cbc1ad1ac2d59339667419eb8cdde6eb61e3d", "tag": "v3.2.0", "rules_version": 13 }
+  { "sha": "59d89421af93a897026c735860bf21b6eb4f7b26", "tag": "v4.1.0", "rules_version": 13 },
+  { "sha": "c32b4b8b198b65d0bd9d63490e847ff7b53989d4", "tag": "v4.0.0", "rules_version": 13 },
+  { "sha": "e59cbc1ad1ac2d59339667419eb8cdde6eb61e3d", "tag": "v3.2.0", "rules_version": 13 },
+  { "sha": "7667f588f2f73a90cea6c7ac70e78266c4f76616", "tag": "v3.1.0", "rules_version": 13 },
+  { "sha": "daf44fb950173508f38bd2406030372c1d1162b1", "tag": "v3.0.0", "rules_version": 13 },
+  { "sha": "ce27ba3b4a9a139d9a20a4a07d69fabb52f1e5bc", "tag": "v2.4.0", "rules_version": 13 }
 ]
