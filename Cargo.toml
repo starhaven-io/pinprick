@@ -47,14 +47,14 @@ toml = "1"
 semver = "1"
 sha2 = "0.11"
 minisign-verify = "0.3.2"
-oxc_allocator = "0.163"
-oxc_ast = "0.163"
-oxc_parser = { version = "0.163", default-features = false }
-oxc_semantic = "0.163"
-oxc_span = "0.163"
-ruff_python_ast = "=0.0.24"
-ruff_python_parser = "=0.0.24"
-ruff_text_size = "=0.0.24"
+oxc_allocator = "0.164"
+oxc_ast = "0.164"
+oxc_parser = { version = "0.164", default-features = false }
+oxc_semantic = "0.164"
+oxc_span = "0.164"
+ruff_python_ast = "=0.0.25"
+ruff_python_parser = "=0.0.25"
+ruff_text_size = "=0.0.25"
 rustix = { version = "1", features = ["fs"] }
 
 [build-dependencies]
